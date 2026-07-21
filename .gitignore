@@ -1,0 +1,13 @@
+# Build-Artefakte
+build/
+dist/
+installer_out/
+*.spec
+__pycache__/
+
+# FFmpeg-Binaries (zu groß fürs Repo – Quelle siehe README)
+bin/
+
+# Lokales
+settings.ini
+.claude/

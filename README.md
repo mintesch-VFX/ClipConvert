@@ -1,0 +1,66 @@
+# ClipConvert
+
+Kleiner Drag&Drop-Videokonverter auf FFmpeg-Basis – als einfacher Ersatz für
+Adobe Media Encoder bei Standard-Konvertierungen.
+
+## Funktionen
+
+- **Clips ins Fenster ziehen** (einzelne Dateien oder ganze Ordner) – Konvertierung startet sofort
+- **Formate:**
+  - ProRes 422 HQ (optimal für Nuke, 10 bit, `.mov`)
+  - ProRes 4444 (mit Alpha, falls die Quelle Alpha hat, `.mov`)
+  - H.264 in kleiner / mittlerer / hoher Bitrate (`.mp4`)
+- **Auflösung:** nativ, 1080p oder 4K UHD (Seitenverhältnis bleibt erhalten)
+- Ausgabe: **gleicher Ordner, gleicher Name mit Namenszusatz hinten**
+  (z.B. `clip_prores.mov` – der Zusatz ist anpassbar)
+- Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
+
+## Entwicklung
+
+```
+py clipconvert.py
+```
+
+Benötigt Python 3.10+, PySide6 und `bin\ffmpeg.exe` / `bin\ffprobe.exe`
+(FFmpeg-Build von https://www.gyan.dev/ffmpeg/builds/).
+
+## Build & Weitergabe
+
+```powershell
+# 1. EXE bauen
+py -m PyInstaller --noconfirm --clean --windowed --name ClipConvert --icon clipconvert.ico clipconvert.py
+
+# 2. FFmpeg in den Build kopieren
+Copy-Item bin -Destination dist\ClipConvert -Recurse
+
+# 3. Installer bauen (Inno Setup 6)
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+Der fertige Installer liegt danach in `installer_out\ClipConvert-Setup-x.x.x.exe` –
+diese eine Datei kannst du weitergeben. Der Installer braucht keine Adminrechte.
+
+**Portable Version:** Der Ordner `dist\ClipConvert` ist komplett eigenständig –
+als ZIP gepackt (`installer_out\ClipConvert-Portable-x.x.x.zip`) einfach
+irgendwo entpacken und `ClipConvert.exe` starten, keine Installation nötig.
+Einstellungen landen in einer `settings.ini` im App-Ordner (echte Portable,
+keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
+auf das Benutzerprofil aus.
+
+```powershell
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.1.0.zip
+```
+
+## Technische Details
+
+| Preset | Codec-Einstellungen |
+|---|---|
+| ProRes 422 HQ | `prores_ks` Profil 3, `yuv422p10le`, Audio PCM 16 bit |
+| ProRes 4444 | `prores_ks` Profil 4, `yuv(a)444p10le`, Audio PCM 16 bit |
+| H.264 klein | `libx264` CRF 26, preset slow, AAC 160k |
+| H.264 mittel | `libx264` CRF 21, preset slow, AAC 192k |
+| H.264 hoch | `libx264` CRF 16, preset slow, AAC 256k |
+
+Skalierung mit Lanczos, Seitenverhältnis bleibt erhalten, Maße werden auf
+gerade Werte gebracht (Codec-Anforderung). H.264 bekommt `+faststart`
+(streamingfähig). Metadaten der Quelle werden übernommen.
