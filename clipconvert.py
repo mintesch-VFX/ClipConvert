@@ -19,16 +19,17 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QSize
-from PySide6.QtGui import QIcon, QFont
+from PySide6.QtCore import (Qt, QThread, Signal, QSettings, QSize, QMutex,
+                            QWaitCondition)
+from PySide6.QtGui import QIcon, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QProgressBar,
-    QMessageBox, QStyleFactory,
+    QMessageBox, QStyleFactory, QDialog, QSlider,
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -166,7 +167,7 @@ def probe(path: str) -> dict:
     except Exception:
         return {}
     info = {"duration": 0.0, "pix_fmt": "", "width": 0, "height": 0,
-            "has_video": False}
+            "has_video": False, "fps": 0.0, "frames": 0}
     try:
         info["duration"] = float(data.get("format", {}).get("duration", 0.0))
     except (TypeError, ValueError):
@@ -182,7 +183,49 @@ def probe(path: str) -> dict:
                     info["duration"] = float(s.get("duration", 0.0))
                 except (TypeError, ValueError):
                     pass
+            info["fps"] = _parse_fps(s.get("r_frame_rate")
+                                     or s.get("avg_frame_rate") or "")
+    if info["fps"] > 0 and info["duration"] > 0:
+        info["frames"] = max(1, round(info["duration"] * info["fps"]))
     return info
+
+
+def _parse_fps(rate: str) -> float:
+    """'30000/1001' oder '25/1' → float. Ungültig → 0.0."""
+    try:
+        if "/" in rate:
+            num, den = rate.split("/", 1)
+            den = float(den)
+            return float(num) / den if den else 0.0
+        return float(rate)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def extract_frame(src: str, t_sec: float, height: int = 360) -> bytes:
+    """Ein einzelnes Frame an Position t als PNG-Bytes (schneller Seek)."""
+    try:
+        return subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostdin", "-ss", f"{max(0.0, t_sec):.3f}",
+             "-i", src, "-frames:v", "1", "-vf", f"scale=-2:{height}",
+             "-f", "image2", "-vcodec", "png", "pipe:1"],
+            capture_output=True, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        ).stdout or b""
+    except Exception:
+        return b""
+
+
+def format_tc(t_sec: float, fps: float) -> str:
+    """Sekunden → HH:MM:SS:FF (Frames anhand fps)."""
+    if fps <= 0:
+        fps = 25.0
+    total = max(0, round(t_sec * fps))
+    ff = int(total % round(fps))
+    secs = total // round(fps)
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}:{ff:02d}"
 
 
 def source_has_alpha(pix_fmt: str) -> bool:
@@ -203,12 +246,32 @@ def unique_output(path: Path) -> Path:
         n += 1
 
 
+def numbered_output(src_path: Path, suffix: str, container: str,
+                    reserved: set) -> Path:
+    """Nächstes freies {stem}{suffix}_NN{container} (2-stellig, ab _01).
+    Prüft Platte und die reservierten (noch nicht geschriebenen) Pfade."""
+    n = 1
+    while True:
+        cand = src_path.with_name(
+            f"{src_path.stem}{suffix}_{n:02d}{container}")
+        if not cand.exists() and cand not in reserved:
+            reserved.add(cand)
+            return cand
+        n += 1
+
+
 def build_command(src: str, preset: Preset, res_key: str,
-                  suffix: str, info: dict) -> tuple:
-    """Erzeugt (ffmpeg-Kommando, Ausgabepfad)."""
+                  suffix: str, info: dict, out_path: Path = None,
+                  start: float = None, end: float = None) -> tuple:
+    """Erzeugt (ffmpeg-Kommando, Ausgabepfad).
+
+    out_path: fertigen Pfad vorgeben (statt selbst zu berechnen).
+    start/end (Sekunden): nur diesen Bereich rendern (In/Out-Trim).
+    """
     src_path = Path(src)
-    out_path = unique_output(
-        src_path.with_name(f"{src_path.stem}{suffix}{preset.container}"))
+    if out_path is None:
+        out_path = unique_output(
+            src_path.with_name(f"{src_path.stem}{suffix}{preset.container}"))
 
     pix_fmt = preset.pix_fmt
     if not pix_fmt:  # ProRes 4444: Alpha nur wenn die Quelle welches hat
@@ -227,9 +290,13 @@ def build_command(src: str, preset: Preset, res_key: str,
         if info.get("width", 0) % 2 or info.get("height", 0) % 2:
             filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
 
-    cmd = [FFMPEG, "-hide_banner", "-y", "-i", src,
-           "-map", "0:v:0", "-map", "0:a?",
-           *preset.video_args, "-pix_fmt", pix_fmt]
+    cmd = [FFMPEG, "-hide_banner", "-y"]
+    if start is not None:  # schneller, framegenauer Seek beim Re-Encode
+        cmd += ["-ss", f"{max(0.0, start):.3f}"]
+    cmd += ["-i", src, "-map", "0:v:0", "-map", "0:a?"]
+    if start is not None and end is not None and end > start:
+        cmd += ["-t", f"{end - start:.3f}"]  # Output-Timeline startet bei 0
+    cmd += [*preset.video_args, "-pix_fmt", pix_fmt]
     if filters:
         cmd += ["-vf", ",".join(filters)]
     cmd += [*preset.audio_args,
@@ -251,6 +318,8 @@ class Job:
     suffix: str
     row_id: int
     out_path: Path = field(default=None)
+    start: float = field(default=None)   # In-Punkt in Sekunden (None = ganzer Clip)
+    end: float = field(default=None)     # Out-Punkt in Sekunden
 
 
 class ConvertWorker(QThread):
@@ -288,9 +357,13 @@ class ConvertWorker(QThread):
         if not info.get("has_video"):
             self.job_done.emit(job.row_id, False, "Keine Videospur gefunden")
             return
-        duration = info.get("duration", 0.0)
+        if job.start is not None and job.end is not None:
+            duration = max(0.001, job.end - job.start)
+        else:
+            duration = info.get("duration", 0.0)
         cmd, out_path = build_command(job.src, job.preset, job.res_key,
-                                      job.suffix, info)
+                                      job.suffix, info, out_path=job.out_path,
+                                      start=job.start, end=job.end)
         job.out_path = out_path
         self.job_started.emit(job.row_id, out_path.name)
 
@@ -330,6 +403,227 @@ class ConvertWorker(QThread):
 
 
 # --------------------------------------------------------------------------
+# In/Out-Trim-Fenster
+# --------------------------------------------------------------------------
+
+class FrameExtractor(QThread):
+    """Extrahiert Vorschau-Frames im Hintergrund. Schnelle Slider-Bewegungen
+    werden zusammengefasst – es wird immer nur die neueste Position gerendert."""
+    frame_ready = Signal(float, bytes)   # angeforderte Zeit, PNG-Bytes
+
+    def __init__(self, src: str, height: int = 360, parent=None):
+        super().__init__(parent)
+        self.src = src
+        self.height = height
+        self._mutex = QMutex()
+        self._cond = QWaitCondition()
+        self._pending = None      # angeforderte Zeit oder None
+        self._abort = False
+
+    def request(self, t_sec: float):
+        self._mutex.lock()
+        self._pending = t_sec
+        self._cond.wakeOne()
+        self._mutex.unlock()
+
+    def stop(self):
+        self._mutex.lock()
+        self._abort = True
+        self._cond.wakeOne()
+        self._mutex.unlock()
+
+    def run(self):
+        while True:
+            self._mutex.lock()
+            while self._pending is None and not self._abort:
+                self._cond.wait(self._mutex)
+            if self._abort:
+                self._mutex.unlock()
+                return
+            t = self._pending
+            self._pending = None
+            self._mutex.unlock()
+
+            data = extract_frame(self.src, t, self.height)
+            if not self._abort and data:
+                self.frame_ready.emit(t, data)
+
+
+class TrimDialog(QDialog):
+    """Setzt In-/Out-Punkt per Frame-Scrubber (FFmpeg-Vorschau)."""
+    PREVIEW_H = 360
+
+    def __init__(self, src: str, info: dict, parent=None):
+        super().__init__(parent)
+        self.src = src
+        self.duration = max(0.001, info.get("duration", 0.0))
+        self.fps = info.get("fps", 0.0) or 25.0
+        self.frames = info.get("frames", 0) or max(
+            1, round(self.duration * self.fps))
+        self.in_frame = 0
+        self.out_frame = self.frames - 1
+        self.result_range = None
+
+        self.setWindowTitle(f"In/Out setzen – {Path(src).name}")
+        self.setModal(True)
+        self.resize(720, 560)
+        self._build_ui()
+
+        self.extractor = FrameExtractor(src, self.PREVIEW_H, self)
+        self.extractor.frame_ready.connect(self._on_frame)
+        self.extractor.start()
+        self._goto_frame(0)
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+        root.setContentsMargins(12, 12, 12, 12)
+
+        self.preview = QLabel("Lade Vorschau …")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumHeight(self.PREVIEW_H)
+        self.preview.setStyleSheet("background:#111; border:1px solid #44494e;")
+        root.addWidget(self.preview, 1)
+
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, self.frames - 1)
+        self.slider.valueChanged.connect(self._slider_changed)
+        root.addWidget(self.slider)
+
+        pos = QHBoxLayout()
+        self.prev_btn = QPushButton("◀ Frame")
+        self.prev_btn.clicked.connect(lambda: self._step(-1))
+        self.next_btn = QPushButton("Frame ▶")
+        self.next_btn.clicked.connect(lambda: self._step(1))
+        self.pos_label = QLabel()
+        self.pos_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pos.addWidget(self.prev_btn)
+        pos.addWidget(self.pos_label, 1)
+        pos.addWidget(self.next_btn)
+        root.addLayout(pos)
+
+        mark = QHBoxLayout()
+        self.set_in_btn = QPushButton("In = hier")
+        self.set_in_btn.clicked.connect(self._set_in)
+        self.goto_in_btn = QPushButton("⇤ In")
+        self.goto_in_btn.clicked.connect(lambda: self._goto_frame(self.in_frame))
+        self.goto_out_btn = QPushButton("Out ⇥")
+        self.goto_out_btn.clicked.connect(lambda: self._goto_frame(self.out_frame))
+        self.set_out_btn = QPushButton("Out = hier")
+        self.set_out_btn.clicked.connect(self._set_out)
+        mark.addWidget(self.set_in_btn)
+        mark.addWidget(self.goto_in_btn)
+        mark.addStretch(1)
+        mark.addWidget(self.goto_out_btn)
+        mark.addWidget(self.set_out_btn)
+        root.addLayout(mark)
+
+        self.range_label = QLabel()
+        self.range_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.range_label.setStyleSheet("color:#9aa0a6;")
+        root.addWidget(self.range_label)
+
+        btn = QHBoxLayout()
+        self.full_btn = QPushButton("Ganzer Clip")
+        self.full_btn.clicked.connect(self._use_full)
+        self.skip_btn = QPushButton("Überspringen")
+        self.skip_btn.clicked.connect(self.reject)
+        self.ok_btn = QPushButton("Übernehmen")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self._accept)
+        btn.addWidget(self.full_btn)
+        btn.addStretch(1)
+        btn.addWidget(self.skip_btn)
+        btn.addWidget(self.ok_btn)
+        root.addLayout(btn)
+
+        self._update_labels()
+
+    # ---------- Navigation ----------
+    def _slider_changed(self, val):
+        self.extractor.request(val / self.fps)
+        self._update_labels()
+
+    def _goto_frame(self, frame):
+        frame = max(0, min(self.frames - 1, frame))
+        self.slider.blockSignals(True)
+        self.slider.setValue(frame)
+        self.slider.blockSignals(False)
+        self.extractor.request(frame / self.fps)
+        self._update_labels()
+
+    def _step(self, delta):
+        self._goto_frame(self.slider.value() + delta)
+
+    def _set_in(self):
+        self.in_frame = self.slider.value()
+        if self.out_frame <= self.in_frame:
+            self.out_frame = min(self.frames - 1, self.in_frame + 1)
+        self._update_labels()
+
+    def _set_out(self):
+        self.out_frame = self.slider.value()
+        if self.in_frame >= self.out_frame:
+            self.in_frame = max(0, self.out_frame - 1)
+        self._update_labels()
+
+    def _update_labels(self):
+        cur = self.slider.value()
+        self.pos_label.setText(
+            f"{format_tc(cur / self.fps, self.fps)}   (Frame {cur} / {self.frames - 1})")
+        in_tc = format_tc(self.in_frame / self.fps, self.fps)
+        out_tc = format_tc((self.out_frame + 1) / self.fps, self.fps)
+        dur = (self.out_frame - self.in_frame + 1) / self.fps
+        self.range_label.setText(
+            f"In {in_tc}   →   Out {out_tc}     Dauer {dur:.2f}s "
+            f"({self.out_frame - self.in_frame + 1} Frames)")
+
+    # ---------- Vorschau ----------
+    def _on_frame(self, t_sec, data):
+        pm = QPixmap()
+        if pm.loadFromData(data, "PNG"):
+            self.preview.setPixmap(pm.scaled(
+                self.preview.width(), self.preview.height(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    # ---------- Abschluss ----------
+    def _use_full(self):
+        self.result_range = (0.0, self.duration)
+        self._finish()
+
+    def _accept(self):
+        # Out-Punkt inklusive → +1 Frame in Sekunden; auf Dauer begrenzen
+        start = self.in_frame / self.fps
+        end = min(self.duration, (self.out_frame + 1) / self.fps)
+        if end <= start:
+            QMessageBox.information(self, APP_NAME,
+                                    "Out-Punkt muss nach dem In-Punkt liegen.")
+            return
+        self.result_range = (start, end)
+        self._finish()
+
+    def _finish(self):
+        self._stop_extractor()
+        self.accept()
+
+    def reject(self):
+        self._stop_extractor()
+        super().reject()
+
+    def closeEvent(self, e):
+        self._stop_extractor()
+        super().closeEvent(e)
+
+    def _stop_extractor(self):
+        if self.extractor is not None:
+            self.extractor.stop()
+            self.extractor.wait(2000)
+            self.extractor = None
+
+
+# --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
 
@@ -347,6 +641,7 @@ QPushButton {
 }
 QPushButton:hover { background: #454b51; }
 QPushButton:disabled { color: #777; }
+QPushButton:checked { background: #3d6fa5; border-color: #4d84c4; }
 QTreeWidget {
     background: #1d2023; border: 2px dashed #4a5056; border-radius: 8px;
 }
@@ -408,6 +703,7 @@ class MainWindow(QWidget):
         self._row_counter = 0
         self._items = {}          # row_id -> QTreeWidgetItem
         self._suffix_dirty = False
+        self._reserved = set()    # bereits vergebene _NN-Ausgabepfade
         self._build_ui()
         self._restore_settings()
 
@@ -444,7 +740,12 @@ class MainWindow(QWidget):
         self.suffix_edit = QLineEdit(PRESETS[0].suffix)
         self.suffix_edit.textEdited.connect(self._suffix_edited)
         prow.addWidget(self.suffix_edit, 1)
-        prow.addStretch(2)
+        self.trim_btn = QPushButton("In/Out setzen")
+        self.trim_btn.setCheckable(True)
+        self.trim_btn.setToolTip(
+            "Aktiv: beim Reinziehen öffnet sich pro Clip ein Fenster zum "
+            "Setzen von In-/Out-Punkt. Ausgaben werden _01, _02 … nummeriert.")
+        prow.addWidget(self.trim_btn)
         root.addLayout(prow)
 
         self.drop_list = DropList()
@@ -483,10 +784,13 @@ class MainWindow(QWidget):
         if idx >= 0:
             self.res_box.setCurrentIndex(idx)
         self.suffix_edit.setText(self._current_preset().suffix)
+        self.trim_btn.setChecked(
+            str(self.settings.value("trim_mode", "false")).lower() == "true")
 
     def closeEvent(self, e):
         self.settings.setValue("preset", self.preset_box.currentData())
         self.settings.setValue("resolution", self.res_box.currentData())
+        self.settings.setValue("trim_mode", self.trim_btn.isChecked())
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
@@ -509,6 +813,29 @@ class MainWindow(QWidget):
         res_key = self.res_box.currentData()
         suffix = self.suffix_edit.text().strip() or preset.suffix
         suffix = re.sub(r'[\\/:*?"<>|]', "_", suffix)
+        trim = self.trim_btn.isChecked()
+
+        # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
+        prepared = []   # (path, start, end, out_path)
+        for path in paths:
+            if not trim:
+                prepared.append((path, None, None, None))
+                continue
+            info = probe(path)
+            if not info.get("has_video"):
+                QMessageBox.warning(self, APP_NAME,
+                                    f"Keine Videospur:\n{Path(path).name}")
+                continue
+            dlg = TrimDialog(path, info, self)
+            if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.result_range:
+                continue  # übersprungen
+            start, end = dlg.result_range
+            out_path = numbered_output(Path(path), suffix, preset.container,
+                                       self._reserved)
+            prepared.append((path, start, end, out_path))
+
+        if not prepared:
+            return
 
         if self.worker is None or not self.worker.isRunning():
             self.worker = ConvertWorker(self)
@@ -520,15 +847,19 @@ class MainWindow(QWidget):
         else:
             fresh = False
 
-        for path in paths:
+        for path, start, end, out_path in prepared:
             self._row_counter += 1
             rid = self._row_counter
             item = QTreeWidgetItem([Path(path).name, "Wartet …"])
             item.setToolTip(0, path)
+            if start is not None:
+                item.setText(0, f"{Path(path).name}  ✂")
+                item.setToolTip(0, f"{path}\nBereich {start:.2f}s – {end:.2f}s")
             self.drop_list.addTopLevelItem(item)
             self._items[rid] = item
             self.worker.add(Job(src=path, preset=preset, res_key=res_key,
-                                suffix=suffix, row_id=rid))
+                                suffix=suffix, row_id=rid, out_path=out_path,
+                                start=start, end=end))
 
         self.stop_btn.setEnabled(True)
         self.total_bar.setFormat("Konvertiere … %p%")

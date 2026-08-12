@@ -13,6 +13,11 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 - **Auflösung:** nativ, 1080p oder 4K UHD (Seitenverhältnis bleibt erhalten)
 - Ausgabe: **gleicher Ordner, gleicher Name mit Namenszusatz hinten**
   (z.B. `clip_prores.mov` – der Zusatz ist anpassbar)
+- **In/Out setzen** (Toggle): Beim Reinziehen öffnet sich pro Clip ein Fenster,
+  in dem per Frame-Scrubber (FFmpeg-Vorschau, framegenau, funktioniert mit
+  ProRes/MXF/allem) ein In- und Out-Punkt gesetzt wird. Nur dieser Bereich wird
+  gerendert. Getrimmte Ausgaben werden durchnummeriert (`clip_prores_01.mov`,
+  `_02`, `_03` …) – erneutes Reinziehen desselben Clips überschreibt nichts.
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -48,7 +53,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.1.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.2.0.zip
 ```
 
 ## Technische Details
@@ -64,3 +69,8 @@ Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConve
 Skalierung mit Lanczos, Seitenverhältnis bleibt erhalten, Maße werden auf
 gerade Werte gebracht (Codec-Anforderung). H.264 bekommt `+faststart`
 (streamingfähig). Metadaten der Quelle werden übernommen.
+
+Beim Trimmen wird per `-ss` (vor `-i`, schneller framegenauer Seek) und `-t`
+(Dauer) nur der gewählte Bereich neu enkodiert. Der Out-Punkt ist inklusive
+(Bereichslänge = Out − In + 1 Frame). Die Vorschau extrahiert einzelne Frames
+über FFmpeg, damit alle Codecs (auch ProRes/MXF) framegenau scrubbar sind.
