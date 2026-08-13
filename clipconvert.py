@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -451,12 +451,15 @@ class FrameExtractor(QThread):
 
 
 class Timeline(QWidget):
-    """Zeitleiste mit Playhead, In-/Out-Markern und blauem Balken NUR im
-    In–Out-Bereich. API bewusst slider-ähnlich (value/setValue/valueChanged/
-    sliderPressed), damit der Dialog kaum angepasst werden muss."""
+    """Zeitleiste mit Playhead und In-/Out-Markern. In/Out lassen sich direkt
+    per Drag&Drop verschieben, sonst scrubbt ein Klick den Playhead. Blauer
+    Balken NUR im In–Out-Bereich. API bewusst slider-ähnlich
+    (value/setValue/valueChanged/sliderPressed)."""
     valueChanged = Signal(int)
     sliderPressed = Signal()
+    markersChanged = Signal(int, int, str)   # in, out, aktiver Marker ("in"/"out")
     PAD = 10
+    GRAB = 9                                   # Fangradius für die Marker (px)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -464,7 +467,9 @@ class Timeline(QWidget):
         self._val = 0
         self._in = 0
         self._out = 1
-        self.setMinimumHeight(48)
+        self._drag = None      # None / "in" / "out" / "seek"
+        self.setMinimumHeight(44)
+        self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -499,14 +504,48 @@ class Timeline(QWidget):
         span = max(1, self.width() - 2 * self.PAD)
         return round((xpix - self.PAD) / span * self._max)
 
-    # Maus: klicken/ziehen setzt den Playhead
+    def _hit(self, x):
+        din = abs(x - self._x(self._in))
+        dout = abs(x - self._x(self._out))
+        if din <= self.GRAB and din <= dout:
+            return "in"
+        if dout <= self.GRAB:
+            return "out"
+        return "seek"
+
+    # Maus: In/Out-Marker ziehen, sonst Playhead scrubben
     def mousePressEvent(self, e):
         self.sliderPressed.emit()
-        self.setValue(self._frame_at(e.position().x()))
+        x = e.position().x()
+        self._drag = self._hit(x)
+        if self._drag == "seek":
+            self.setValue(self._frame_at(x))
+        else:
+            self._drag_marker(x)
 
     def mouseMoveEvent(self, e):
-        if e.buttons() & Qt.MouseButton.LeftButton:
-            self.setValue(self._frame_at(e.position().x()))
+        x = e.position().x()
+        if (e.buttons() & Qt.MouseButton.LeftButton) and self._drag:
+            if self._drag == "seek":
+                self.setValue(self._frame_at(x))
+            else:
+                self._drag_marker(x)
+        else:
+            near = self._hit(x) in ("in", "out")
+            self.setCursor(Qt.CursorShape.SplitHCursor if near
+                           else Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+    def _drag_marker(self, x):
+        f = self._frame_at(x)
+        if self._drag == "in":
+            self._in = max(0, min(self._out - 1, f))
+        else:
+            self._out = max(self._in + 1, min(self._max, f))
+        self.update()
+        self.markersChanged.emit(self._in, self._out, self._drag)
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -526,25 +565,14 @@ class Timeline(QWidget):
         # Blauer Balken NUR im In–Out-Bereich
         p.setBrush(QColor("#3d6fa5"))
         p.drawRoundedRect(QRectF(ix, cy - th / 2, max(2.0, ox - ix), th), 3, 3)
-        # In-/Out-Marker (grün / orange): Linie + Fähnchen oben
-        self._marker(p, ix, h, QColor("#46c46a"))
-        self._marker(p, ox, h, QColor("#e0863d"))
-        # Playhead (weiß)
-        px = self._x(self._val)
+        # Marker als schlichte Linien (ohne Pfeile)
+        p.setPen(QPen(QColor("#46c46a"), 3))      # In grün
+        p.drawLine(QPointF(ix, 4), QPointF(ix, h - 4))
+        p.setPen(QPen(QColor("#e0863d"), 3))      # Out orange
+        p.drawLine(QPointF(ox, 4), QPointF(ox, h - 4))
+        px = self._x(self._val)                   # Playhead weiß
         p.setPen(QPen(QColor("#f0f0f0"), 2))
         p.drawLine(QPointF(px, 6), QPointF(px, h - 6))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#f0f0f0"))
-        p.drawPolygon(QPolygonF([QPointF(px - 5, h - 6), QPointF(px + 5, h - 6),
-                                 QPointF(px, h - 13)]))
-
-    def _marker(self, p, x, h, color):
-        p.setPen(QPen(color, 2))
-        p.drawLine(QPointF(x, 4), QPointF(x, h - 4))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(color)
-        p.drawPolygon(QPolygonF([QPointF(x - 5, 4), QPointF(x + 5, 4),
-                                 QPointF(x, 13)]))
 
 
 class TrimDialog(QDialog):
@@ -600,41 +628,43 @@ class TrimDialog(QDialog):
         self.slider.set_in_out(self.in_frame, self.out_frame)
         self.slider.valueChanged.connect(self._slider_changed)
         self.slider.sliderPressed.connect(self._pause)
+        self.slider.markersChanged.connect(self._on_markers)
         root.addWidget(self.slider)
 
-        # Transport-/Timecode-Zeile: Set In … [Frame/Play  TC  Frame] … Set Out
+        # Zeile 1: Frame zurück · Play · Frame vor – mittig unter dem Player
         pos = QHBoxLayout()
-        self.set_in_btn = QPushButton("Set In")
-        self.set_in_btn.clicked.connect(self._set_in)
         self.prev_btn = QPushButton("◀ Frame")
         self.prev_btn.clicked.connect(lambda: self._step(-1))
         self.play_btn = QPushButton("▶ Play")
         self.play_btn.clicked.connect(self._toggle_play)
-        self.pos_label = QLabel()
-        self.pos_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.next_btn = QPushButton("Frame ▶")
         self.next_btn.clicked.connect(lambda: self._step(1))
-        self.set_out_btn = QPushButton("Set Out")
-        self.set_out_btn.clicked.connect(self._set_out)
-        pos.addWidget(self.set_in_btn)
+        pos.addStretch(1)
         pos.addWidget(self.prev_btn)
         pos.addWidget(self.play_btn)
-        pos.addWidget(self.pos_label, 1)
         pos.addWidget(self.next_btn)
-        pos.addWidget(self.set_out_btn)
+        pos.addStretch(1)
         root.addLayout(pos)
 
-        # Sprung-Zeile + In/Out-Anzeige
+        # Zeile 2: Go to In · Set In … [Zeit + In/Out] … Set Out · Go to Out
         mark = QHBoxLayout()
-        self.goto_in_btn = QPushButton("⇤ Go to In")
+        self.goto_in_btn = QPushButton("Go to In")
         self.goto_in_btn.clicked.connect(lambda: self._goto_frame(self.in_frame))
-        self.range_label = QLabel()
-        self.range_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.range_label.setStyleSheet("color:#9aa0a6;")
-        self.goto_out_btn = QPushButton("Go to Out ⇥")
+        self.set_in_btn = QPushButton("Set In")
+        self.set_in_btn.clicked.connect(self._set_in)
+        self.info_label = QLabel()
+        self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.info_label.setStyleSheet("color:#c8ccd0;")
+        self.set_out_btn = QPushButton("Set Out")
+        self.set_out_btn.clicked.connect(self._set_out)
+        self.goto_out_btn = QPushButton("Go to Out")
         self.goto_out_btn.clicked.connect(lambda: self._goto_frame(self.out_frame))
         mark.addWidget(self.goto_in_btn)
-        mark.addWidget(self.range_label, 1)
+        mark.addWidget(self.set_in_btn)
+        mark.addStretch(1)
+        mark.addWidget(self.info_label)
+        mark.addStretch(1)
+        mark.addWidget(self.set_out_btn)
         mark.addWidget(self.goto_out_btn)
         root.addLayout(mark)
 
@@ -686,15 +716,21 @@ class TrimDialog(QDialog):
     def _update_labels(self):
         cur = self.slider.value()
         self.slider.set_in_out(self.in_frame, self.out_frame)
-        self.pos_label.setText(
-            f"{format_tc(cur / self.fps, self.fps)}   "
-            f"(frame {cur} / {self.frames - 1})")
+        cur_tc = format_tc(cur / self.fps, self.fps)
         in_tc = format_tc(self.in_frame / self.fps, self.fps)
         out_tc = format_tc((self.out_frame + 1) / self.fps, self.fps)
         dur = (self.out_frame - self.in_frame + 1) / self.fps
-        self.range_label.setText(
-            f"In {in_tc}   →   Out {out_tc}     Duration {dur:.2f}s "
-            f"({self.out_frame - self.in_frame + 1} frames)")
+        self.info_label.setText(
+            f"{cur_tc}      In {in_tc}   →   Out {out_tc}      "
+            f"Duration {dur:.2f}s")
+
+    def _on_markers(self, in_frame, out_frame, which):
+        """In/Out per Drag verschoben: übernehmen + gezogenes Frame zeigen."""
+        self.in_frame, self.out_frame = in_frame, out_frame
+        frame = in_frame if which == "in" else out_frame
+        if self.extractor is not None:
+            self.extractor.request(frame / self.fps, self.view_h)
+        self._update_labels()
 
     # ---------- Wiedergabe (nicht realtime, frame-getrieben) ----------
     def _toggle_play(self):

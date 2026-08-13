@@ -2,7 +2,7 @@
 ; Bauen mit:  ISCC.exe installer.iss   (nach dem PyInstaller-Build)
 
 #define MyAppName "ClipConvert"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.5.0"
 #define MyAppExeName "ClipConvert.exe"
 
 [Setup]

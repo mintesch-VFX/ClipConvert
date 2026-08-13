@@ -19,7 +19,8 @@ Adobe Media Encoder bei Standard-Konvertierungen.
   Bereich wird gerendert. Getrimmte Ausgaben werden durchnummeriert
   (`clip_prores_01.mov`, `_02`, `_03` …) – erneutes Reinziehen überschreibt nichts.
 - Oberfläche komplett in **Englisch**.
-- Timeline zeigt **In-/Out-Marker** und den blauen Balken nur im gewählten Bereich.
+- Timeline zeigt **In-/Out-Marker** und den blauen Balken nur im gewählten
+  Bereich; In-/Out-Marker lassen sich direkt **per Drag&Drop** verschieben.
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -55,7 +56,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.4.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.5.0.zip
 ```
 
 ## Technische Details
