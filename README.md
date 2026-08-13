@@ -13,11 +13,12 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 - **Auflösung:** nativ, 1080p oder 4K UHD (Seitenverhältnis bleibt erhalten)
 - Ausgabe: **gleicher Ordner, gleicher Name mit Namenszusatz hinten**
   (z.B. `clip_prores.mov` – der Zusatz ist anpassbar)
-- **In/Out setzen** (Toggle): Beim Reinziehen öffnet sich pro Clip ein Fenster,
-  in dem per Frame-Scrubber (FFmpeg-Vorschau, framegenau, funktioniert mit
-  ProRes/MXF/allem) ein In- und Out-Punkt gesetzt wird. Nur dieser Bereich wird
-  gerendert. Getrimmte Ausgaben werden durchnummeriert (`clip_prores_01.mov`,
-  `_02`, `_03` …) – erneutes Reinziehen desselben Clips überschreibt nichts.
+- **Set In/Out** (Toggle): Beim Reinziehen öffnet sich pro Clip ein großes
+  Fenster mit Frame-Scrubber und **Play-Button** (FFmpeg-Vorschau, framegenau,
+  funktioniert mit ProRes/MXF/allem). In- und Out-Punkt setzen, nur dieser
+  Bereich wird gerendert. Getrimmte Ausgaben werden durchnummeriert
+  (`clip_prores_01.mov`, `_02`, `_03` …) – erneutes Reinziehen überschreibt nichts.
+- Oberfläche komplett in **Englisch**.
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -53,7 +54,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.2.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.3.0.zip
 ```
 
 ## Technische Details

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import (Qt, QThread, Signal, QSettings, QSize, QMutex,
-                            QWaitCondition)
+                            QWaitCondition, QTimer, QElapsedTimer)
 from PySide6.QtGui import QIcon, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -103,7 +103,7 @@ PRESETS = [
     ),
     Preset(
         key="prores_4444",
-        label="ProRes 4444  (mit Alpha)",
+        label="ProRes 4444  (with alpha)",
         suffix="_prores4444",
         container=".mov",
         video_args=["-c:v", "prores_ks", "-profile:v", "4",
@@ -113,8 +113,8 @@ PRESETS = [
     ),
     Preset(
         key="h264_low",
-        label="H.264 – kleine Bitrate",
-        suffix="_h264_klein",
+        label="H.264 – low bitrate",
+        suffix="_h264_low",
         container=".mp4",
         video_args=["-c:v", "libx264", "-preset", "slow", "-crf", "26",
                     "-movflags", "+faststart"],
@@ -123,8 +123,8 @@ PRESETS = [
     ),
     Preset(
         key="h264_med",
-        label="H.264 – mittlere Bitrate",
-        suffix="_h264_mittel",
+        label="H.264 – medium bitrate",
+        suffix="_h264_med",
         container=".mp4",
         video_args=["-c:v", "libx264", "-preset", "slow", "-crf", "21",
                     "-movflags", "+faststart"],
@@ -133,8 +133,8 @@ PRESETS = [
     ),
     Preset(
         key="h264_high",
-        label="H.264 – hohe Bitrate",
-        suffix="_h264_hoch",
+        label="H.264 – high bitrate",
+        suffix="_h264_high",
         container=".mp4",
         video_args=["-c:v", "libx264", "-preset", "slow", "-crf", "16",
                     "-movflags", "+faststart"],
@@ -144,7 +144,7 @@ PRESETS = [
 ]
 
 RESOLUTIONS = [
-    ("native", "Nativ (wie Quelle)", None),
+    ("native", "Native (as source)", None),
     ("1080", "1080p  (max. 1920×1080)", (1920, 1080)),
     ("2160", "4K UHD  (max. 3840×2160)", (3840, 2160)),
 ]
@@ -355,7 +355,7 @@ class ConvertWorker(QThread):
     def _run_job(self, job: Job):
         info = probe(job.src)
         if not info.get("has_video"):
-            self.job_done.emit(job.row_id, False, "Keine Videospur gefunden")
+            self.job_done.emit(job.row_id, False, "No video track found")
             return
         if job.start is not None and job.end is not None:
             duration = max(0.001, job.end - job.start)
@@ -374,7 +374,7 @@ class ConvertWorker(QThread):
                 creationflags=CREATE_NO_WINDOW,
             )
         except OSError as exc:
-            self.job_done.emit(job.row_id, False, f"FFmpeg-Start fehlgeschlagen: {exc}")
+            self.job_done.emit(job.row_id, False, f"FFmpeg failed to start: {exc}")
             return
 
         for line in self._proc.stdout:
@@ -391,7 +391,7 @@ class ConvertWorker(QThread):
 
         if self._stop:
             out_path.unlink(missing_ok=True)
-            self.job_done.emit(job.row_id, False, "Abgebrochen")
+            self.job_done.emit(job.row_id, False, "Cancelled")
         elif rc == 0:
             self.progress.emit(job.row_id, 100)
             self.job_done.emit(job.row_id, True, out_path.name)
@@ -399,7 +399,7 @@ class ConvertWorker(QThread):
             out_path.unlink(missing_ok=True)
             last = [l for l in stderr_tail.strip().splitlines() if l.strip()]
             self.job_done.emit(job.row_id, False,
-                               last[-1] if last else f"FFmpeg-Fehler (Code {rc})")
+                               last[-1] if last else f"FFmpeg error (code {rc})")
 
 
 # --------------------------------------------------------------------------
@@ -417,12 +417,12 @@ class FrameExtractor(QThread):
         self.height = height
         self._mutex = QMutex()
         self._cond = QWaitCondition()
-        self._pending = None      # angeforderte Zeit oder None
+        self._pending = None      # (Zeit, Höhe) oder None
         self._abort = False
 
-    def request(self, t_sec: float):
+    def request(self, t_sec: float, height: int = None):
         self._mutex.lock()
-        self._pending = t_sec
+        self._pending = (t_sec, height or self.height)
         self._cond.wakeOne()
         self._mutex.unlock()
 
@@ -440,18 +440,18 @@ class FrameExtractor(QThread):
             if self._abort:
                 self._mutex.unlock()
                 return
-            t = self._pending
+            t, h = self._pending
             self._pending = None
             self._mutex.unlock()
 
-            data = extract_frame(self.src, t, self.height)
+            data = extract_frame(self.src, t, h)
             if not self._abort and data:
                 self.frame_ready.emit(t, data)
 
 
 class TrimDialog(QDialog):
-    """Setzt In-/Out-Punkt per Frame-Scrubber (FFmpeg-Vorschau)."""
-    PREVIEW_H = 360
+    """Set in/out point via FFmpeg frame scrubber (works with any codec)."""
+    PLAY_H = 360          # kleinere, schnellere Frames während der Wiedergabe
 
     def __init__(self, src: str, info: dict, parent=None):
         super().__init__(parent)
@@ -463,13 +463,24 @@ class TrimDialog(QDialog):
         self.in_frame = 0
         self.out_frame = self.frames - 1
         self.result_range = None
+        self.playing = False
+        self._play_clock = QElapsedTimer()
 
-        self.setWindowTitle(f"In/Out setzen – {Path(src).name}")
+        # Viewer ~2,5× (360→900), aber nie größer als der Bildschirm.
+        vid_w = info.get("width", 0) or 16
+        vid_h = info.get("height", 0) or 9
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.view_h = max(360, min(900, int(avail.height() * 0.62)))
+        win_w = min(avail.width() - 80,
+                    int(self.view_h * vid_w / max(1, vid_h)) + 60)
+        win_h = min(avail.height() - 80, self.view_h + 210)
+
+        self.setWindowTitle(f"Set In/Out — {Path(src).name}")
         self.setModal(True)
-        self.resize(720, 560)
         self._build_ui()
+        self.resize(max(720, win_w), win_h)
 
-        self.extractor = FrameExtractor(src, self.PREVIEW_H, self)
+        self.extractor = FrameExtractor(src, self.view_h, self)
         self.extractor.frame_ready.connect(self._on_frame)
         self.extractor.start()
         self._goto_frame(0)
@@ -480,56 +491,60 @@ class TrimDialog(QDialog):
         root.setSpacing(8)
         root.setContentsMargins(12, 12, 12, 12)
 
-        self.preview = QLabel("Lade Vorschau …")
+        self.preview = QLabel("Loading preview …")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumHeight(self.PREVIEW_H)
+        self.preview.setMinimumHeight(self.view_h)
         self.preview.setStyleSheet("background:#111; border:1px solid #44494e;")
         root.addWidget(self.preview, 1)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, self.frames - 1)
         self.slider.valueChanged.connect(self._slider_changed)
+        self.slider.sliderPressed.connect(self._pause)
         root.addWidget(self.slider)
 
+        # Transport-/Timecode-Zeile: Set In … [Frame/Play  TC  Frame] … Set Out
         pos = QHBoxLayout()
+        self.set_in_btn = QPushButton("Set In")
+        self.set_in_btn.clicked.connect(self._set_in)
         self.prev_btn = QPushButton("◀ Frame")
         self.prev_btn.clicked.connect(lambda: self._step(-1))
-        self.next_btn = QPushButton("Frame ▶")
-        self.next_btn.clicked.connect(lambda: self._step(1))
+        self.play_btn = QPushButton("▶ Play")
+        self.play_btn.clicked.connect(self._toggle_play)
         self.pos_label = QLabel()
         self.pos_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_btn = QPushButton("Frame ▶")
+        self.next_btn.clicked.connect(lambda: self._step(1))
+        self.set_out_btn = QPushButton("Set Out")
+        self.set_out_btn.clicked.connect(self._set_out)
+        pos.addWidget(self.set_in_btn)
         pos.addWidget(self.prev_btn)
+        pos.addWidget(self.play_btn)
         pos.addWidget(self.pos_label, 1)
         pos.addWidget(self.next_btn)
+        pos.addWidget(self.set_out_btn)
         root.addLayout(pos)
 
+        # Sprung-Zeile + In/Out-Anzeige
         mark = QHBoxLayout()
-        self.set_in_btn = QPushButton("In = hier")
-        self.set_in_btn.clicked.connect(self._set_in)
-        self.goto_in_btn = QPushButton("⇤ In")
+        self.goto_in_btn = QPushButton("⇤ Go to In")
         self.goto_in_btn.clicked.connect(lambda: self._goto_frame(self.in_frame))
-        self.goto_out_btn = QPushButton("Out ⇥")
-        self.goto_out_btn.clicked.connect(lambda: self._goto_frame(self.out_frame))
-        self.set_out_btn = QPushButton("Out = hier")
-        self.set_out_btn.clicked.connect(self._set_out)
-        mark.addWidget(self.set_in_btn)
-        mark.addWidget(self.goto_in_btn)
-        mark.addStretch(1)
-        mark.addWidget(self.goto_out_btn)
-        mark.addWidget(self.set_out_btn)
-        root.addLayout(mark)
-
         self.range_label = QLabel()
         self.range_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.range_label.setStyleSheet("color:#9aa0a6;")
-        root.addWidget(self.range_label)
+        self.goto_out_btn = QPushButton("Go to Out ⇥")
+        self.goto_out_btn.clicked.connect(lambda: self._goto_frame(self.out_frame))
+        mark.addWidget(self.goto_in_btn)
+        mark.addWidget(self.range_label, 1)
+        mark.addWidget(self.goto_out_btn)
+        root.addLayout(mark)
 
         btn = QHBoxLayout()
-        self.full_btn = QPushButton("Ganzer Clip")
+        self.full_btn = QPushButton("Full clip")
         self.full_btn.clicked.connect(self._use_full)
-        self.skip_btn = QPushButton("Überspringen")
+        self.skip_btn = QPushButton("Skip")
         self.skip_btn.clicked.connect(self.reject)
-        self.ok_btn = QPushButton("Übernehmen")
+        self.ok_btn = QPushButton("Apply")
         self.ok_btn.setDefault(True)
         self.ok_btn.clicked.connect(self._accept)
         btn.addWidget(self.full_btn)
@@ -546,6 +561,7 @@ class TrimDialog(QDialog):
         self._update_labels()
 
     def _goto_frame(self, frame):
+        self._pause()
         frame = max(0, min(self.frames - 1, frame))
         self.slider.blockSignals(True)
         self.slider.setValue(frame)
@@ -571,13 +587,56 @@ class TrimDialog(QDialog):
     def _update_labels(self):
         cur = self.slider.value()
         self.pos_label.setText(
-            f"{format_tc(cur / self.fps, self.fps)}   (Frame {cur} / {self.frames - 1})")
+            f"{format_tc(cur / self.fps, self.fps)}   "
+            f"(frame {cur} / {self.frames - 1})")
         in_tc = format_tc(self.in_frame / self.fps, self.fps)
         out_tc = format_tc((self.out_frame + 1) / self.fps, self.fps)
         dur = (self.out_frame - self.in_frame + 1) / self.fps
         self.range_label.setText(
-            f"In {in_tc}   →   Out {out_tc}     Dauer {dur:.2f}s "
-            f"({self.out_frame - self.in_frame + 1} Frames)")
+            f"In {in_tc}   →   Out {out_tc}     Duration {dur:.2f}s "
+            f"({self.out_frame - self.in_frame + 1} frames)")
+
+    # ---------- Wiedergabe (nicht realtime, frame-getrieben) ----------
+    def _toggle_play(self):
+        self._pause() if self.playing else self._play()
+
+    def _play(self):
+        if self.frames <= 1:
+            return
+        # Am Ende? Dann von In (bzw. Anfang) neu starten.
+        if self.slider.value() >= self._play_end():
+            self._goto_frame(self.in_frame if self.out_frame > self.in_frame else 0)
+        self.playing = True
+        self.play_btn.setText("⏸ Pause")
+        self._request_play_frame(self.slider.value())
+
+    def _pause(self):
+        if not self.playing:
+            return
+        self.playing = False
+        self.play_btn.setText("▶ Play")
+        # aktuelles Frame nochmal scharf (view_h) nachladen
+        self.extractor.request(self.slider.value() / self.fps, self.view_h)
+
+    def _play_end(self):
+        return self.out_frame if self.out_frame > self.in_frame else self.frames - 1
+
+    def _request_play_frame(self, frame):
+        self._play_clock.restart()
+        self.extractor.request(frame / self.fps, self.PLAY_H)
+
+    def _play_advance(self):
+        if not self.playing:
+            return
+        nf = self.slider.value() + 1
+        if nf > self._play_end() or nf >= self.frames:
+            self._pause()
+            return
+        self.slider.blockSignals(True)
+        self.slider.setValue(nf)
+        self.slider.blockSignals(False)
+        self._update_labels()
+        self._request_play_frame(nf)
 
     # ---------- Vorschau ----------
     def _on_frame(self, t_sec, data):
@@ -587,6 +646,11 @@ class TrimDialog(QDialog):
                 self.preview.width(), self.preview.height(),
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation))
+        if self.playing:
+            # nie schneller als Realtime; bei langsamer Extraktion eben langsamer
+            interval = 1000.0 / self.fps
+            delay = max(0, int(interval - self._play_clock.elapsed()))
+            QTimer.singleShot(delay, self._play_advance)
 
     # ---------- Abschluss ----------
     def _use_full(self):
@@ -599,20 +663,23 @@ class TrimDialog(QDialog):
         end = min(self.duration, (self.out_frame + 1) / self.fps)
         if end <= start:
             QMessageBox.information(self, APP_NAME,
-                                    "Out-Punkt muss nach dem In-Punkt liegen.")
+                                    "Out point must be after the in point.")
             return
         self.result_range = (start, end)
         self._finish()
 
     def _finish(self):
+        self.playing = False
         self._stop_extractor()
         self.accept()
 
     def reject(self):
+        self.playing = False
         self._stop_extractor()
         super().reject()
 
     def closeEvent(self, e):
+        self.playing = False
         self._stop_extractor()
         super().closeEvent(e)
 
@@ -663,7 +730,7 @@ class DropList(QTreeWidget):
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setHeaderLabels(["Datei", "Status"])
+        self.setHeaderLabels(["File", "Status"])
         self.setRootIsDecorated(False)
         self.setSelectionMode(QTreeWidget.NoSelection)
         self.header().setStretchLastSection(False)
@@ -713,7 +780,7 @@ class MainWindow(QWidget):
         root.setSpacing(10)
         root.setContentsMargins(14, 14, 14, 14)
 
-        title = QLabel("Clips hier reinziehen – fertig.")
+        title = QLabel("Drop clips here — done.")
         f = QFont()
         f.setPointSize(13)
         f.setBold(True)
@@ -728,7 +795,7 @@ class MainWindow(QWidget):
         self.preset_box.currentIndexChanged.connect(self._preset_changed)
         row.addWidget(self.preset_box, 2)
 
-        row.addWidget(QLabel("Auflösung:"))
+        row.addWidget(QLabel("Resolution:"))
         self.res_box = QComboBox()
         for key, label, _ in RESOLUTIONS:
             self.res_box.addItem(label, key)
@@ -736,15 +803,15 @@ class MainWindow(QWidget):
         root.addLayout(row)
 
         prow = QHBoxLayout()
-        prow.addWidget(QLabel("Namenszusatz:"))
+        prow.addWidget(QLabel("Suffix:"))
         self.suffix_edit = QLineEdit(PRESETS[0].suffix)
         self.suffix_edit.textEdited.connect(self._suffix_edited)
         prow.addWidget(self.suffix_edit, 1)
-        self.trim_btn = QPushButton("In/Out setzen")
+        self.trim_btn = QPushButton("Set In/Out")
         self.trim_btn.setCheckable(True)
         self.trim_btn.setToolTip(
-            "Aktiv: beim Reinziehen öffnet sich pro Clip ein Fenster zum "
-            "Setzen von In-/Out-Punkt. Ausgaben werden _01, _02 … nummeriert.")
+            "When active, dropping a clip opens a window to set an in/out "
+            "point per clip. Outputs are numbered _01, _02 …")
         prow.addWidget(self.trim_btn)
         root.addLayout(prow)
 
@@ -754,13 +821,13 @@ class MainWindow(QWidget):
 
         self.total_bar = QProgressBar()
         self.total_bar.setValue(0)
-        self.total_bar.setFormat("Bereit")
+        self.total_bar.setFormat("Ready")
         root.addWidget(self.total_bar)
 
         brow = QHBoxLayout()
-        self.clear_btn = QPushButton("Liste leeren")
+        self.clear_btn = QPushButton("Clear list")
         self.clear_btn.clicked.connect(self.clear_list)
-        self.stop_btn = QPushButton("Abbrechen")
+        self.stop_btn = QPushButton("Cancel")
         self.stop_btn.clicked.connect(self.stop_all)
         self.stop_btn.setEnabled(False)
         brow.addWidget(self.clear_btn)
@@ -768,8 +835,8 @@ class MainWindow(QWidget):
         brow.addWidget(self.stop_btn)
         root.addLayout(brow)
 
-        hint = QLabel("Ausgabe: gleicher Ordner, gleicher Name mit Zusatz hinten. "
-                      "Vorhandene Dateien werden nicht überschrieben.")
+        hint = QLabel("Output: same folder, same name with suffix appended. "
+                      "Existing files are never overwritten.")
         hint.setStyleSheet("color:#9aa0a6; font-size:11px;")
         root.addWidget(hint)
 
@@ -824,7 +891,7 @@ class MainWindow(QWidget):
             info = probe(path)
             if not info.get("has_video"):
                 QMessageBox.warning(self, APP_NAME,
-                                    f"Keine Videospur:\n{Path(path).name}")
+                                    f"No video track:\n{Path(path).name}")
                 continue
             dlg = TrimDialog(path, info, self)
             if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.result_range:
@@ -850,11 +917,11 @@ class MainWindow(QWidget):
         for path, start, end, out_path in prepared:
             self._row_counter += 1
             rid = self._row_counter
-            item = QTreeWidgetItem([Path(path).name, "Wartet …"])
+            item = QTreeWidgetItem([Path(path).name, "Waiting …"])
             item.setToolTip(0, path)
             if start is not None:
                 item.setText(0, f"{Path(path).name}  ✂")
-                item.setToolTip(0, f"{path}\nBereich {start:.2f}s – {end:.2f}s")
+                item.setToolTip(0, f"{path}\nRange {start:.2f}s – {end:.2f}s")
             self.drop_list.addTopLevelItem(item)
             self._items[rid] = item
             self.worker.add(Job(src=path, preset=preset, res_key=res_key,
@@ -862,19 +929,19 @@ class MainWindow(QWidget):
                                 start=start, end=end))
 
         self.stop_btn.setEnabled(True)
-        self.total_bar.setFormat("Konvertiere … %p%")
+        self.total_bar.setFormat("Converting … %p%")
         if fresh:
             self.worker.start()
 
     def clear_list(self):
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self, APP_NAME,
-                                    "Bitte erst abbrechen oder warten, bis alles fertig ist.")
+                                    "Please cancel or wait until everything is finished.")
             return
         self.drop_list.clear()
         self._items.clear()
         self.total_bar.setValue(0)
-        self.total_bar.setFormat("Bereit")
+        self.total_bar.setFormat("Ready")
 
     def stop_all(self):
         if self.worker:
@@ -901,7 +968,7 @@ class MainWindow(QWidget):
         item = self._items.get(rid)
         if item:
             if ok:
-                item.setText(1, f"✓ fertig")
+                item.setText(1, f"✓ done")
                 item.setToolTip(1, msg)
                 item.setForeground(1, Qt.GlobalColor.green)
             else:
@@ -914,8 +981,8 @@ class MainWindow(QWidget):
         ok = sum(1 for it in self._items.values() if it.text(1).startswith("✓"))
         fail = sum(1 for it in self._items.values() if it.text(1).startswith("✗"))
         self.total_bar.setValue(100)
-        self.total_bar.setFormat(f"Fertig – {ok} ok"
-                                 + (f", {fail} Fehler" if fail else ""))
+        self.total_bar.setFormat(f"Done – {ok} ok"
+                                 + (f", {fail} failed" if fail else ""))
 
 
 def main():
