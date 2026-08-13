@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -631,56 +631,52 @@ class TrimDialog(QDialog):
         self.slider.markersChanged.connect(self._on_markers)
         root.addWidget(self.slider)
 
-        # Zeile 1: Frame zurück · Play · Frame vor – mittig unter dem Player
-        pos = QHBoxLayout()
+        # Zeile 1: Go to In · Set In … ◀ Frame · Play · Frame ▶ … Set Out · Go to Out
+        row1 = QHBoxLayout()
+        self.goto_in_btn = QPushButton("Go to In")
+        self.goto_in_btn.clicked.connect(lambda: self._goto_frame(self.in_frame))
+        self.set_in_btn = QPushButton("Set In")
+        self.set_in_btn.clicked.connect(self._set_in)
         self.prev_btn = QPushButton("◀ Frame")
         self.prev_btn.clicked.connect(lambda: self._step(-1))
         self.play_btn = QPushButton("▶ Play")
         self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn = QPushButton("Frame ▶")
         self.next_btn.clicked.connect(lambda: self._step(1))
-        pos.addStretch(1)
-        pos.addWidget(self.prev_btn)
-        pos.addWidget(self.play_btn)
-        pos.addWidget(self.next_btn)
-        pos.addStretch(1)
-        root.addLayout(pos)
-
-        # Zeile 2: Go to In · Set In … [Zeit + In/Out] … Set Out · Go to Out
-        mark = QHBoxLayout()
-        self.goto_in_btn = QPushButton("Go to In")
-        self.goto_in_btn.clicked.connect(lambda: self._goto_frame(self.in_frame))
-        self.set_in_btn = QPushButton("Set In")
-        self.set_in_btn.clicked.connect(self._set_in)
-        self.info_label = QLabel()
-        self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.info_label.setStyleSheet("color:#c8ccd0;")
         self.set_out_btn = QPushButton("Set Out")
         self.set_out_btn.clicked.connect(self._set_out)
         self.goto_out_btn = QPushButton("Go to Out")
         self.goto_out_btn.clicked.connect(lambda: self._goto_frame(self.out_frame))
-        mark.addWidget(self.goto_in_btn)
-        mark.addWidget(self.set_in_btn)
-        mark.addStretch(1)
-        mark.addWidget(self.info_label)
-        mark.addStretch(1)
-        mark.addWidget(self.set_out_btn)
-        mark.addWidget(self.goto_out_btn)
-        root.addLayout(mark)
+        row1.addWidget(self.goto_in_btn)
+        row1.addWidget(self.set_in_btn)
+        row1.addStretch(1)
+        row1.addWidget(self.prev_btn)
+        row1.addWidget(self.play_btn)
+        row1.addWidget(self.next_btn)
+        row1.addStretch(1)
+        row1.addWidget(self.set_out_btn)
+        row1.addWidget(self.goto_out_btn)
+        root.addLayout(row1)
 
-        btn = QHBoxLayout()
+        # Zeile 2: Full clip … [Zeit + In/Out + Dauer] … Skip · Apply
+        row2 = QHBoxLayout()
         self.full_btn = QPushButton("Full clip")
         self.full_btn.clicked.connect(self._use_full)
+        self.info_label = QLabel()
+        self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.info_label.setStyleSheet("color:#c8ccd0;")
         self.skip_btn = QPushButton("Skip")
         self.skip_btn.clicked.connect(self.reject)
         self.ok_btn = QPushButton("Apply")
         self.ok_btn.setDefault(True)
         self.ok_btn.clicked.connect(self._accept)
-        btn.addWidget(self.full_btn)
-        btn.addStretch(1)
-        btn.addWidget(self.skip_btn)
-        btn.addWidget(self.ok_btn)
-        root.addLayout(btn)
+        row2.addWidget(self.full_btn)
+        row2.addStretch(1)
+        row2.addWidget(self.info_label)
+        row2.addStretch(1)
+        row2.addWidget(self.skip_btn)
+        row2.addWidget(self.ok_btn)
+        root.addLayout(row2)
 
         self._update_labels()
 
