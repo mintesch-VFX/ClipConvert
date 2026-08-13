@@ -20,16 +20,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import (Qt, QThread, Signal, QSettings, QSize, QMutex,
-                            QWaitCondition, QTimer, QElapsedTimer)
-from PySide6.QtGui import QIcon, QFont, QPixmap
+                            QWaitCondition, QTimer, QElapsedTimer, QRectF,
+                            QPointF)
+from PySide6.QtGui import QIcon, QFont, QPixmap, QPainter, QColor, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QProgressBar,
-    QMessageBox, QStyleFactory, QDialog, QSlider,
+    QMessageBox, QStyleFactory, QDialog, QSizePolicy,
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -449,6 +450,103 @@ class FrameExtractor(QThread):
                 self.frame_ready.emit(t, data)
 
 
+class Timeline(QWidget):
+    """Zeitleiste mit Playhead, In-/Out-Markern und blauem Balken NUR im
+    In–Out-Bereich. API bewusst slider-ähnlich (value/setValue/valueChanged/
+    sliderPressed), damit der Dialog kaum angepasst werden muss."""
+    valueChanged = Signal(int)
+    sliderPressed = Signal()
+    PAD = 10
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._max = 1
+        self._val = 0
+        self._in = 0
+        self._out = 1
+        self.setMinimumHeight(48)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # slider-ähnliche API
+    def setRange(self, lo, hi):
+        self._max = max(1, hi)
+        self._out = self._max
+        self.update()
+
+    def value(self):
+        return self._val
+
+    def setValue(self, v):
+        v = max(0, min(self._max, int(v)))
+        changed = v != self._val
+        self._val = v
+        self.update()
+        if changed and not self.signalsBlocked():
+            self.valueChanged.emit(v)
+
+    def set_in_out(self, in_frame, out_frame):
+        self._in, self._out = in_frame, out_frame
+        self.update()
+
+    # Geometrie
+    def _x(self, frame):
+        span = max(1, self.width() - 2 * self.PAD)
+        return self.PAD + span * frame / self._max
+
+    def _frame_at(self, xpix):
+        span = max(1, self.width() - 2 * self.PAD)
+        return round((xpix - self.PAD) / span * self._max)
+
+    # Maus: klicken/ziehen setzt den Playhead
+    def mousePressEvent(self, e):
+        self.sliderPressed.emit()
+        self.setValue(self._frame_at(e.position().x()))
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self.setValue(self._frame_at(e.position().x()))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        h = self.height()
+        cy = h / 2
+        th = 6
+        x0 = self._x(0)
+        x1 = self._x(self._max)
+        ix = self._x(max(0, min(self._max, self._in)))
+        ox = self._x(max(0, min(self._max, self._out)))
+
+        # Grund-Track
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2d3135"))
+        p.drawRoundedRect(QRectF(x0, cy - th / 2, x1 - x0, th), 3, 3)
+        # Blauer Balken NUR im In–Out-Bereich
+        p.setBrush(QColor("#3d6fa5"))
+        p.drawRoundedRect(QRectF(ix, cy - th / 2, max(2.0, ox - ix), th), 3, 3)
+        # In-/Out-Marker (grün / orange): Linie + Fähnchen oben
+        self._marker(p, ix, h, QColor("#46c46a"))
+        self._marker(p, ox, h, QColor("#e0863d"))
+        # Playhead (weiß)
+        px = self._x(self._val)
+        p.setPen(QPen(QColor("#f0f0f0"), 2))
+        p.drawLine(QPointF(px, 6), QPointF(px, h - 6))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#f0f0f0"))
+        p.drawPolygon(QPolygonF([QPointF(px - 5, h - 6), QPointF(px + 5, h - 6),
+                                 QPointF(px, h - 13)]))
+
+    def _marker(self, p, x, h, color):
+        p.setPen(QPen(color, 2))
+        p.drawLine(QPointF(x, 4), QPointF(x, h - 4))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawPolygon(QPolygonF([QPointF(x - 5, 4), QPointF(x + 5, 4),
+                                 QPointF(x, 13)]))
+
+
 class TrimDialog(QDialog):
     """Set in/out point via FFmpeg frame scrubber (works with any codec)."""
     PLAY_H = 360          # kleinere, schnellere Frames während der Wiedergabe
@@ -497,8 +595,9 @@ class TrimDialog(QDialog):
         self.preview.setStyleSheet("background:#111; border:1px solid #44494e;")
         root.addWidget(self.preview, 1)
 
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider = Timeline()
         self.slider.setRange(0, self.frames - 1)
+        self.slider.set_in_out(self.in_frame, self.out_frame)
         self.slider.valueChanged.connect(self._slider_changed)
         self.slider.sliderPressed.connect(self._pause)
         root.addWidget(self.slider)
@@ -586,6 +685,7 @@ class TrimDialog(QDialog):
 
     def _update_labels(self):
         cur = self.slider.value()
+        self.slider.set_in_out(self.in_frame, self.out_frame)
         self.pos_label.setText(
             f"{format_tc(cur / self.fps, self.fps)}   "
             f"(frame {cur} / {self.frames - 1})")
