@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,11 +27,11 @@ from PySide6.QtGui import QIcon, QFont, QPixmap, QPainter, QColor, QPen, QPolygo
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QProgressBar,
-    QMessageBox, QStyleFactory, QDialog, QSizePolicy,
+    QMessageBox, QStyleFactory, QDialog, QSizePolicy, QCheckBox,
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -168,12 +169,15 @@ def probe(path: str) -> dict:
     except Exception:
         return {}
     info = {"duration": 0.0, "pix_fmt": "", "width": 0, "height": 0,
-            "has_video": False, "fps": 0.0, "frames": 0}
+            "has_video": False, "has_audio": False, "fps": 0.0, "fps_avg": 0.0,
+            "frames": 0}
     try:
         info["duration"] = float(data.get("format", {}).get("duration", 0.0))
     except (TypeError, ValueError):
         pass
     for s in data.get("streams", []):
+        if s.get("codec_type") == "audio":
+            info["has_audio"] = True
         if s.get("codec_type") == "video" and not info["has_video"]:
             info["has_video"] = True
             info["pix_fmt"] = s.get("pix_fmt", "") or ""
@@ -186,9 +190,25 @@ def probe(path: str) -> dict:
                     pass
             info["fps"] = _parse_fps(s.get("r_frame_rate")
                                      or s.get("avg_frame_rate") or "")
+            info["fps_avg"] = _parse_fps(s.get("avg_frame_rate") or "")
     if info["fps"] > 0 and info["duration"] > 0:
         info["frames"] = max(1, round(info["duration"] * info["fps"]))
+    # fps_avg als stabiler Mittelwert (auch bei VFR); Fallback frames/duration
+    if info["fps_avg"] <= 0 and info["duration"] > 0 and info["frames"] > 0:
+        info["fps_avg"] = info["frames"] / info["duration"]
+    if info["fps_avg"] <= 0:
+        info["fps_avg"] = info["fps"]
     return info
+
+
+def cfr_target(fps: float) -> int:
+    """Ziel-Framerate für die CFR-Konformierung: 29,97→30, 59,94→60.
+    0 = kein Snap (andere Raten bleiben unberührt)."""
+    if 28.5 < fps < 31.5:
+        return 30
+    if 58.5 < fps < 61.5:
+        return 60
+    return 0
 
 
 def _parse_fps(rate: str) -> float:
@@ -263,11 +283,14 @@ def numbered_output(src_path: Path, suffix: str, container: str,
 
 def build_command(src: str, preset: Preset, res_key: str,
                   suffix: str, info: dict, out_path: Path = None,
-                  start: float = None, end: float = None) -> tuple:
+                  start: float = None, end: float = None,
+                  cfr: bool = True) -> tuple:
     """Erzeugt (ffmpeg-Kommando, Ausgabepfad).
 
     out_path: fertigen Pfad vorgeben (statt selbst zu berechnen).
     start/end (Sekunden): nur diesen Bereich rendern (In/Out-Trim).
+    cfr: 29,97/59,94 (auch VFR) auf exakt 30/60 fps CFR konformieren (ohne
+         Framedrop – jedes Quell-Frame wird 1:1 auf das CFR-Raster gelegt).
     """
     src_path = Path(src)
     if out_path is None:
@@ -291,6 +314,19 @@ def build_command(src: str, preset: Preset, res_key: str,
         if info.get("width", 0) % 2 or info.get("height", 0) % 2:
             filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
 
+    # CFR-Konformierung auf 30/60: jedes Frame 1:1 aufs Raster (kein Drop)
+    fps_avg = info.get("fps_avg", 0.0) or 0.0
+    fps_out = cfr_target(fps_avg) if cfr else 0
+    if fps_out and abs(fps_avg - fps_out) < 0.01:
+        fps_out = 0  # schon exakt am Ziel – nichts zu tun
+    audio_filter = []
+    if fps_out:
+        filters.append(f"setpts=N/({fps_out}*TB)")
+        if info.get("has_audio") and fps_avg > 0:
+            ratio = fps_out / fps_avg          # ~1,001 – Ton mitziehen (Sync)
+            if 0.5 < ratio < 2.0 and abs(ratio - 1.0) > 1e-4:
+                audio_filter = ["-af", f"atempo={ratio:.6f}"]
+
     cmd = [FFMPEG, "-hide_banner", "-y"]
     if start is not None:  # schneller, framegenauer Seek beim Re-Encode
         cmd += ["-ss", f"{max(0.0, start):.3f}"]
@@ -300,7 +336,9 @@ def build_command(src: str, preset: Preset, res_key: str,
     cmd += [*preset.video_args, "-pix_fmt", pix_fmt]
     if filters:
         cmd += ["-vf", ",".join(filters)]
-    cmd += [*preset.audio_args,
+    if fps_out:
+        cmd += ["-r", str(fps_out), "-fps_mode", "cfr"]
+    cmd += [*preset.audio_args, *audio_filter,
             "-map_metadata", "0",
             "-progress", "pipe:1", "-nostats",
             str(out_path)]
@@ -321,6 +359,7 @@ class Job:
     out_path: Path = field(default=None)
     start: float = field(default=None)   # In-Punkt in Sekunden (None = ganzer Clip)
     end: float = field(default=None)     # Out-Punkt in Sekunden
+    cfr: bool = field(default=True)      # 29,97/59,94 → 30/60 CFR konformieren
 
 
 class ConvertWorker(QThread):
@@ -364,17 +403,22 @@ class ConvertWorker(QThread):
             duration = info.get("duration", 0.0)
         cmd, out_path = build_command(job.src, job.preset, job.res_key,
                                       job.suffix, info, out_path=job.out_path,
-                                      start=job.start, end=job.end)
+                                      start=job.start, end=job.end, cfr=job.cfr)
         job.out_path = out_path
         self.job_started.emit(job.row_id, out_path.name)
 
+        # stderr in eine Tempdatei statt in eine Pipe: sonst kann der 64-KB-
+        # Pipe-Puffer bei vielen FFmpeg-Warnungen (v.a. VFR) volllaufen, FFmpeg
+        # blockiert beim Schreiben und die Konvertierung hängt (z.B. bei 98%).
+        err_file = tempfile.TemporaryFile(mode="w+b")
         try:
             self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cmd, stdout=subprocess.PIPE, stderr=err_file,
                 text=True, encoding="utf-8", errors="replace",
                 creationflags=CREATE_NO_WINDOW,
             )
         except OSError as exc:
+            err_file.close()
             self.job_done.emit(job.row_id, False, f"FFmpeg failed to start: {exc}")
             return
 
@@ -386,9 +430,15 @@ class ConvertWorker(QThread):
                 pct = min(99, int(int(m.group(1)) / 10000 / duration))
                 self.progress.emit(job.row_id, pct)
 
-        stderr_tail = self._proc.stderr.read()[-2000:] if self._proc.stderr else ""
         rc = self._proc.wait()
         self._proc = None
+        try:
+            err_file.seek(0)
+            stderr_tail = err_file.read()[-2000:].decode("utf-8", "replace")
+        except Exception:
+            stderr_tail = ""
+        finally:
+            err_file.close()
 
         if self._stop:
             out_path.unlink(missing_ok=True)
@@ -947,6 +997,17 @@ class MainWindow(QWidget):
         prow.addWidget(self.trim_btn)
         root.addLayout(prow)
 
+        crow = QHBoxLayout()
+        self.cfr_check = QCheckBox("Snap 29.97 / 59.94 → 30 / 60 fps (CFR)")
+        self.cfr_check.setChecked(True)
+        self.cfr_check.setToolTip(
+            "Convert variable / 29.97 / 59.94 fps clips to exactly 30 or 60 fps "
+            "constant frame rate — no dropped frames (length may change slightly, "
+            "audio is kept in sync). Other rates (24/25/50) are left untouched.")
+        crow.addWidget(self.cfr_check)
+        crow.addStretch(1)
+        root.addLayout(crow)
+
         self.drop_list = DropList()
         self.drop_list.files_dropped.connect(self.add_files)
         root.addWidget(self.drop_list, 1)
@@ -985,11 +1046,14 @@ class MainWindow(QWidget):
         self.suffix_edit.setText(self._current_preset().suffix)
         self.trim_btn.setChecked(
             str(self.settings.value("trim_mode", "false")).lower() == "true")
+        self.cfr_check.setChecked(
+            str(self.settings.value("cfr_snap", "true")).lower() == "true")
 
     def closeEvent(self, e):
         self.settings.setValue("preset", self.preset_box.currentData())
         self.settings.setValue("resolution", self.res_box.currentData())
         self.settings.setValue("trim_mode", self.trim_btn.isChecked())
+        self.settings.setValue("cfr_snap", self.cfr_check.isChecked())
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
@@ -1013,6 +1077,7 @@ class MainWindow(QWidget):
         suffix = self.suffix_edit.text().strip() or preset.suffix
         suffix = re.sub(r'[\\/:*?"<>|]', "_", suffix)
         trim = self.trim_btn.isChecked()
+        cfr = self.cfr_check.isChecked()
 
         # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
         prepared = []   # (path, start, end, out_path)
@@ -1058,7 +1123,7 @@ class MainWindow(QWidget):
             self._items[rid] = item
             self.worker.add(Job(src=path, preset=preset, res_key=res_key,
                                 suffix=suffix, row_id=rid, out_path=out_path,
-                                start=start, end=end))
+                                start=start, end=end, cfr=cfr))
 
         self.stop_btn.setEnabled(True)
         self.total_bar.setFormat("Converting … %p%")

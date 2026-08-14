@@ -11,6 +11,10 @@ Adobe Media Encoder bei Standard-Konvertierungen.
   - ProRes 4444 (mit Alpha, falls die Quelle Alpha hat, `.mov`)
   - H.264 in kleiner / mittlerer / hoher Bitrate (`.mp4`)
 - **Auflösung:** nativ, 1080p oder 4K UHD (Seitenverhältnis bleibt erhalten)
+- **CFR 30/60** (Checkbox, standardmäßig an): Clips mit 29,97/59,94 fps oder
+  variabler Framerate werden auf exakt 30 bzw. 60 fps CFR konformiert – **ohne
+  Framedrop** (jedes Frame bleibt, Länge ändert sich minimal, Ton bleibt synchron).
+  Andere Raten (24/25/50) bleiben unberührt.
 - Ausgabe: **gleicher Ordner, gleicher Name mit Namenszusatz hinten**
   (z.B. `clip_prores.mov` – der Zusatz ist anpassbar)
 - **Set In/Out** (Toggle): Beim Reinziehen öffnet sich pro Clip ein großes
@@ -56,7 +60,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.5.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.7.0.zip
 ```
 
 ## Technische Details
@@ -77,3 +81,12 @@ Beim Trimmen wird per `-ss` (vor `-i`, schneller framegenauer Seek) und `-t`
 (Dauer) nur der gewählte Bereich neu enkodiert. Der Out-Punkt ist inklusive
 (Bereichslänge = Out − In + 1 Frame). Die Vorschau extrahiert einzelne Frames
 über FFmpeg, damit alle Codecs (auch ProRes/MXF) framegenau scrubbar sind.
+
+CFR-Konformierung: bei 29,97/59,94 fps (oder VFR) wird per `setpts=N/(T*TB)`
+jedes Frame neu auf ein 30- bzw. 60-fps-Raster indiziert und mit `-r T
+-fps_mode cfr` als CFR ausgegeben – kein Frame wird gedroppt. Der Ton wird per
+`atempo=T/fps_avg` (~0,1%) mitgezogen, damit er synchron bleibt.
+
+FFmpeg-`stderr` läuft in eine temporäre Datei (nicht in eine Pipe), damit der
+Pipe-Puffer bei vielen Warnungen (v.a. VFR) nicht volllaufen und die
+Konvertierung blockieren kann.
