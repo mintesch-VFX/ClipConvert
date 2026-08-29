@@ -31,12 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
     ".mts", ".m2ts", ".m2v", ".wmv", ".flv", ".vob", ".ts", ".mp4v", ".3gp",
-    ".dv", ".y4m", ".ogv", ".gif",
+    ".dv", ".y4m", ".ogv", ".gif", ".webp",
 }
 
 # Wird von ffmpeg nicht immer sauber gemeldet – Prozess-Prio für Windows
@@ -281,6 +281,30 @@ def numbered_output(src_path: Path, suffix: str, container: str,
         n += 1
 
 
+def webp_to_png(src: str) -> list:
+    """WebP → PNG mit Alpha. Statisch → eine PNG, animiert → PNG-Sequenz
+    (jedes Frame als _0001.png …). Gibt die geschriebenen Pfade zurück."""
+    from PIL import Image  # lazy; wird von PyInstaller mitgebündelt
+
+    src_path = Path(src)
+    outputs = []
+    with Image.open(src) as im:
+        n = getattr(im, "n_frames", 1)
+        if n > 1:
+            width = max(4, len(str(n)))  # z.B. 0001
+            for i in range(n):
+                im.seek(i)
+                out = unique_output(src_path.with_name(
+                    f"{src_path.stem}_{i + 1:0{width}d}.png"))
+                im.convert("RGBA").save(out, "PNG")
+                outputs.append(out)
+        else:
+            out = unique_output(src_path.with_name(f"{src_path.stem}.png"))
+            im.convert("RGBA").save(out, "PNG")
+            outputs.append(out)
+    return outputs
+
+
 def build_command(src: str, preset: Preset, res_key: str,
                   suffix: str, info: dict, out_path: Path = None,
                   start: float = None, end: float = None,
@@ -393,6 +417,9 @@ class ConvertWorker(QThread):
         self.all_done.emit()
 
     def _run_job(self, job: Job):
+        if Path(job.src).suffix.lower() == ".webp":
+            self._run_webp(job)
+            return
         info = probe(job.src)
         if not info.get("has_video"):
             self.job_done.emit(job.row_id, False, "No video track found")
@@ -451,6 +478,21 @@ class ConvertWorker(QThread):
             last = [l for l in stderr_tail.strip().splitlines() if l.strip()]
             self.job_done.emit(job.row_id, False,
                                last[-1] if last else f"FFmpeg error (code {rc})")
+
+    def _run_webp(self, job: Job):
+        """WebP → PNG mit Alpha (kein FFmpeg)."""
+        self.job_started.emit(job.row_id, Path(job.src).stem + ".png")
+        try:
+            outs = webp_to_png(job.src)
+        except Exception as exc:
+            self.job_done.emit(job.row_id, False, f"WebP → PNG failed: {exc}")
+            return
+        if self._stop:
+            self.job_done.emit(job.row_id, False, "Cancelled")
+            return
+        self.progress.emit(job.row_id, 100)
+        msg = outs[0].name if len(outs) == 1 else f"{len(outs)} PNG frames"
+        self.job_done.emit(job.row_id, True, msg)
 
 
 # --------------------------------------------------------------------------
@@ -1082,6 +1124,9 @@ class MainWindow(QWidget):
         # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
         prepared = []   # (path, start, end, out_path)
         for path in paths:
+            if Path(path).suffix.lower() == ".webp":
+                prepared.append((path, None, None, None))  # WebP → PNG, kein Trim
+                continue
             if not trim:
                 prepared.append((path, None, None, None))
                 continue

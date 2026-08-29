@@ -25,6 +25,9 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 - Oberfläche komplett in **Englisch**.
 - Timeline zeigt **In-/Out-Marker** und den blauen Balken nur im gewählten
   Bereich; In-/Out-Marker lassen sich direkt **per Drag&Drop** verschieben.
+- **WebP → PNG**: Wird eine `.webp`-Datei reingezogen, wird sie zu **PNG mit
+  Alpha** gewandelt (statisch → eine PNG, animiert → PNG-Sequenz). Presets/
+  Auflösung/Trim gelten dafür nicht.
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -33,7 +36,8 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 py clipconvert.py
 ```
 
-Benötigt Python 3.10+, PySide6 und `bin\ffmpeg.exe` / `bin\ffprobe.exe`
+Benötigt Python 3.10+, PySide6, Pillow (für WebP→PNG) und
+`bin\ffmpeg.exe` / `bin\ffprobe.exe`
 (FFmpeg-Build von https://www.gyan.dev/ffmpeg/builds/).
 
 ## Build & Weitergabe
