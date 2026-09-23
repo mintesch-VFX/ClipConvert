@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -308,13 +308,14 @@ def webp_to_png(src: str) -> list:
 def build_command(src: str, preset: Preset, res_key: str,
                   suffix: str, info: dict, out_path: Path = None,
                   start: float = None, end: float = None,
-                  cfr: bool = True) -> tuple:
+                  cfr: bool = True, audio: bool = True) -> tuple:
     """Erzeugt (ffmpeg-Kommando, Ausgabepfad).
 
     out_path: fertigen Pfad vorgeben (statt selbst zu berechnen).
     start/end (Sekunden): nur diesen Bereich rendern (In/Out-Trim).
     cfr: 29,97/59,94 (auch VFR) auf exakt 30/60 fps CFR konformieren (ohne
          Framedrop – jedes Quell-Frame wird 1:1 auf das CFR-Raster gelegt).
+    audio: Tonspur mit übernehmen/transcodieren (False = ohne Ton, -an).
     """
     src_path = Path(src)
     if out_path is None:
@@ -346,7 +347,7 @@ def build_command(src: str, preset: Preset, res_key: str,
     audio_filter = []
     if fps_out:
         filters.append(f"setpts=N/({fps_out}*TB)")
-        if info.get("has_audio") and fps_avg > 0:
+        if audio and info.get("has_audio") and fps_avg > 0:
             ratio = fps_out / fps_avg          # ~1,001 – Ton mitziehen (Sync)
             if 0.5 < ratio < 2.0 and abs(ratio - 1.0) > 1e-4:
                 audio_filter = ["-af", f"atempo={ratio:.6f}"]
@@ -354,7 +355,9 @@ def build_command(src: str, preset: Preset, res_key: str,
     cmd = [FFMPEG, "-hide_banner", "-y"]
     if start is not None:  # schneller, framegenauer Seek beim Re-Encode
         cmd += ["-ss", f"{max(0.0, start):.3f}"]
-    cmd += ["-i", src, "-map", "0:v:0", "-map", "0:a?"]
+    cmd += ["-i", src, "-map", "0:v:0"]
+    if audio:
+        cmd += ["-map", "0:a?"]
     if start is not None and end is not None and end > start:
         cmd += ["-t", f"{end - start:.3f}"]  # Output-Timeline startet bei 0
     cmd += [*preset.video_args, "-pix_fmt", pix_fmt]
@@ -362,8 +365,11 @@ def build_command(src: str, preset: Preset, res_key: str,
         cmd += ["-vf", ",".join(filters)]
     if fps_out:
         cmd += ["-r", str(fps_out), "-fps_mode", "cfr"]
-    cmd += [*preset.audio_args, *audio_filter,
-            "-map_metadata", "0",
+    if audio:
+        cmd += [*preset.audio_args, *audio_filter]
+    else:
+        cmd += ["-an"]
+    cmd += ["-map_metadata", "0",
             "-progress", "pipe:1", "-nostats",
             str(out_path)]
     return cmd, out_path
@@ -384,6 +390,7 @@ class Job:
     start: float = field(default=None)   # In-Punkt in Sekunden (None = ganzer Clip)
     end: float = field(default=None)     # Out-Punkt in Sekunden
     cfr: bool = field(default=True)      # 29,97/59,94 → 30/60 CFR konformieren
+    audio: bool = field(default=True)    # Tonspur mit übernehmen
 
 
 class ConvertWorker(QThread):
@@ -430,7 +437,8 @@ class ConvertWorker(QThread):
             duration = info.get("duration", 0.0)
         cmd, out_path = build_command(job.src, job.preset, job.res_key,
                                       job.suffix, info, out_path=job.out_path,
-                                      start=job.start, end=job.end, cfr=job.cfr)
+                                      start=job.start, end=job.end, cfr=job.cfr,
+                                      audio=job.audio)
         job.out_path = out_path
         self.job_started.emit(job.row_id, out_path.name)
 
@@ -1046,7 +1054,14 @@ class MainWindow(QWidget):
             "Convert variable / 29.97 / 59.94 fps clips to exactly 30 or 60 fps "
             "constant frame rate — no dropped frames (length may change slightly, "
             "audio is kept in sync). Other rates (24/25/50) are left untouched.")
+        self.audio_check = QCheckBox("Include audio")
+        self.audio_check.setChecked(True)
+        self.audio_check.setToolTip(
+            "Transcode the audio track into the output (ProRes → PCM, H.264 → AAC). "
+            "Uncheck for silent video (e.g. Nuke plates).")
         crow.addWidget(self.cfr_check)
+        crow.addSpacing(16)
+        crow.addWidget(self.audio_check)
         crow.addStretch(1)
         root.addLayout(crow)
 
@@ -1090,12 +1105,15 @@ class MainWindow(QWidget):
             str(self.settings.value("trim_mode", "false")).lower() == "true")
         self.cfr_check.setChecked(
             str(self.settings.value("cfr_snap", "true")).lower() == "true")
+        self.audio_check.setChecked(
+            str(self.settings.value("audio_on", "true")).lower() == "true")
 
     def closeEvent(self, e):
         self.settings.setValue("preset", self.preset_box.currentData())
         self.settings.setValue("resolution", self.res_box.currentData())
         self.settings.setValue("trim_mode", self.trim_btn.isChecked())
         self.settings.setValue("cfr_snap", self.cfr_check.isChecked())
+        self.settings.setValue("audio_on", self.audio_check.isChecked())
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
@@ -1120,6 +1138,7 @@ class MainWindow(QWidget):
         suffix = re.sub(r'[\\/:*?"<>|]', "_", suffix)
         trim = self.trim_btn.isChecked()
         cfr = self.cfr_check.isChecked()
+        audio = self.audio_check.isChecked()
 
         # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
         prepared = []   # (path, start, end, out_path)
@@ -1168,7 +1187,7 @@ class MainWindow(QWidget):
             self._items[rid] = item
             self.worker.add(Job(src=path, preset=preset, res_key=res_key,
                                 suffix=suffix, row_id=rid, out_path=out_path,
-                                start=start, end=end, cfr=cfr))
+                                start=start, end=end, cfr=cfr, audio=audio))
 
         self.stop_btn.setEnabled(True)
         self.total_bar.setFormat("Converting … %p%")

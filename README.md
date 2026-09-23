@@ -25,6 +25,8 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 - Oberfläche komplett in **Englisch**.
 - Timeline zeigt **In-/Out-Marker** und den blauen Balken nur im gewählten
   Bereich; In-/Out-Marker lassen sich direkt **per Drag&Drop** verschieben.
+- **Ton** wird standardmäßig mitkonvertiert (ProRes → PCM, H.264 → AAC);
+  Checkbox **„Include audio"** zum Abschalten (z.B. für stumme Nuke-Plates).
 - **WebP → PNG**: Wird eine `.webp`-Datei reingezogen, wird sie zu **PNG mit
   Alpha** gewandelt (statisch → eine PNG, animiert → PNG-Sequenz). Presets/
   Auflösung/Trim gelten dafür nicht.
@@ -64,7 +66,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.7.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.9.0.zip
 ```
 
 ## Technische Details
