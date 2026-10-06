@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
@@ -90,6 +90,7 @@ class Preset:
     audio_args: list
     pix_fmt: str            # "" = im Preset per Quelle entscheiden
     force_even: bool = True
+    audio_only: bool = False   # reines Audio-Export-Preset (MP3/WAV)
 
 
 PRESETS = [
@@ -142,6 +143,26 @@ PRESETS = [
                     "-movflags", "+faststart"],
         audio_args=["-c:a", "aac", "-b:a", "256k"],
         pix_fmt="yuv420p",
+    ),
+    Preset(
+        key="mp3",
+        label="MP3 – audio only (320 kbps)",
+        suffix="",
+        container=".mp3",
+        video_args=[],
+        audio_args=["-c:a", "libmp3lame", "-b:a", "320k"],
+        pix_fmt="",
+        audio_only=True,
+    ),
+    Preset(
+        key="wav",
+        label="WAV – audio only (PCM 24-bit)",
+        suffix="",
+        container=".wav",
+        video_args=[],
+        audio_args=["-c:a", "pcm_s24le"],
+        pix_fmt="",
+        audio_only=True,
     ),
 ]
 
@@ -322,6 +343,19 @@ def build_command(src: str, preset: Preset, res_key: str,
         out_path = unique_output(
             src_path.with_name(f"{src_path.stem}{suffix}{preset.container}"))
 
+    if preset.audio_only:  # reiner Audio-Export (MP3/WAV), kein Video/CFR/Scale
+        cmd = [FFMPEG, "-hide_banner", "-y"]
+        if start is not None:
+            cmd += ["-ss", f"{max(0.0, start):.3f}"]
+        cmd += ["-i", src, "-vn", "-map", "0:a:0?"]
+        if start is not None and end is not None and end > start:
+            cmd += ["-t", f"{end - start:.3f}"]
+        cmd += [*preset.audio_args,
+                "-map_metadata", "0",
+                "-progress", "pipe:1", "-nostats",
+                str(out_path)]
+        return cmd, out_path
+
     pix_fmt = preset.pix_fmt
     if not pix_fmt:  # ProRes 4444: Alpha nur wenn die Quelle welches hat
         pix_fmt = ("yuva444p10le" if source_has_alpha(info.get("pix_fmt", ""))
@@ -428,7 +462,11 @@ class ConvertWorker(QThread):
             self._run_webp(job)
             return
         info = probe(job.src)
-        if not info.get("has_video"):
+        if job.preset.audio_only:
+            if not info.get("has_audio"):
+                self.job_done.emit(job.row_id, False, "No audio track found")
+                return
+        elif not info.get("has_video"):
             self.job_done.emit(job.row_id, False, "No video track found")
             return
         if job.start is not None and job.end is not None:
@@ -1107,6 +1145,7 @@ class MainWindow(QWidget):
             str(self.settings.value("cfr_snap", "true")).lower() == "true")
         self.audio_check.setChecked(
             str(self.settings.value("audio_on", "true")).lower() == "true")
+        self._update_controls_enabled()
 
     def closeEvent(self, e):
         self.settings.setValue("preset", self.preset_box.currentData())
@@ -1127,6 +1166,14 @@ class MainWindow(QWidget):
     def _preset_changed(self):
         if not self._suffix_dirty:
             self.suffix_edit.setText(self._current_preset().suffix)
+        self._update_controls_enabled()
+
+    def _update_controls_enabled(self):
+        # Auflösung/CFR/Audio-Toggle sind bei reinen Audio-Presets ohne Funktion
+        audio_only = self._current_preset().audio_only
+        self.res_box.setEnabled(not audio_only)
+        self.cfr_check.setEnabled(not audio_only)
+        self.audio_check.setEnabled(not audio_only)
 
     def _suffix_edited(self):
         self._suffix_dirty = True

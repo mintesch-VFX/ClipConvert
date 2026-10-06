@@ -10,6 +10,7 @@ Adobe Media Encoder bei Standard-Konvertierungen.
   - ProRes 422 HQ (optimal für Nuke, 10 bit, `.mov`)
   - ProRes 4444 (mit Alpha, falls die Quelle Alpha hat, `.mov`)
   - H.264 in kleiner / mittlerer / hoher Bitrate (`.mp4`)
+  - MP3 (nur Ton, 320 kbps) und WAV (nur Ton, PCM 24 bit)
 - **Auflösung:** nativ, 1080p oder 4K UHD (Seitenverhältnis bleibt erhalten)
 - **CFR 30/60** (Checkbox, standardmäßig an): Clips mit 29,97/59,94 fps oder
   variabler Framerate werden auf exakt 30 bzw. 60 fps CFR konformiert – **ohne
@@ -66,7 +67,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.9.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.10.0.zip
 ```
 
 ## Technische Details
@@ -78,6 +79,12 @@ Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConve
 | H.264 klein | `libx264` CRF 26, preset slow, AAC 160k |
 | H.264 mittel | `libx264` CRF 21, preset slow, AAC 192k |
 | H.264 hoch | `libx264` CRF 16, preset slow, AAC 256k |
+| MP3 (nur Ton) | `libmp3lame` 320k CBR, `.mp3`, `-vn` |
+| WAV (nur Ton) | `pcm_s24le`, `.wav`, `-vn` |
+
+Reine Audio-Presets (MP3/WAV) extrahieren nur die Tonspur (`-vn`); Auflösung,
+CFR und der Audio-Toggle sind dabei ohne Funktion und werden ausgegraut.
+In/Out-Trim funktioniert auch hier (schneidet den Audiobereich).
 
 Skalierung mit Lanczos, Seitenverhältnis bleibt erhalten, Maße werden auf
 gerade Werte gebracht (Codec-Anforderung). H.264 bekommt `+faststart`
