@@ -31,13 +31,17 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
     ".mts", ".m2ts", ".m2v", ".wmv", ".flv", ".vob", ".ts", ".mp4v", ".3gp",
-    ".dv", ".y4m", ".ogv", ".gif", ".webp",
+    ".dv", ".y4m", ".ogv", ".gif", ".webp", ".svg", ".svgz",
 }
+
+# Bilddateien, die direkt zu PNG gewandelt werden (kein Video-Preset, kein Trim)
+SVG_EXTS = {".svg", ".svgz"}
+IMAGE_EXTS = {".webp"} | SVG_EXTS
 
 # Wird von ffmpeg nicht immer sauber gemeldet – Prozess-Prio für Windows
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -326,6 +330,39 @@ def webp_to_png(src: str) -> list:
     return outputs
 
 
+def svg_to_png(src: str, max_w: int = 3840, max_h: int = 2160) -> Path:
+    """SVG → PNG mit Alpha, skaliert (auch hoch) auf max. max_w×max_h bei
+    erhaltenem Seitenverhältnis. Rendert mit QtSvg (in PySide6 enthalten)."""
+    from PySide6.QtSvg import QSvgRenderer  # lazy; wird von PyInstaller gebündelt
+    from PySide6.QtGui import QImage
+
+    renderer = QSvgRenderer(str(src))
+    if not renderer.isValid():
+        raise ValueError("not a valid SVG file")
+    size = renderer.defaultSize()
+    if size.isEmpty():  # kein width/height → viewBox verwenden
+        size = renderer.viewBoxF().size().toSize()
+    iw, ih = size.width(), size.height()
+    if iw <= 0 or ih <= 0:
+        raise ValueError("SVG has no size (missing width/height/viewBox)")
+
+    scale = min(max_w / iw, max_h / ih)
+    w, h = max(1, round(iw * scale)), max(1, round(ih * scale))
+    img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(0)  # vollständig transparent
+    painter = QPainter(img)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    renderer.render(painter, QRectF(0, 0, w, h))
+    painter.end()
+
+    src_path = Path(src)
+    out = unique_output(src_path.with_name(f"{src_path.stem}.png"))
+    if not img.save(str(out), "PNG"):
+        raise OSError(f"could not write {out.name}")
+    return out
+
+
 def build_command(src: str, preset: Preset, res_key: str,
                   suffix: str, info: dict, out_path: Path = None,
                   start: float = None, end: float = None,
@@ -458,8 +495,12 @@ class ConvertWorker(QThread):
         self.all_done.emit()
 
     def _run_job(self, job: Job):
-        if Path(job.src).suffix.lower() == ".webp":
+        suffix = Path(job.src).suffix.lower()
+        if suffix == ".webp":
             self._run_webp(job)
+            return
+        if suffix in SVG_EXTS:
+            self._run_svg(job)
             return
         info = probe(job.src)
         if job.preset.audio_only:
@@ -524,6 +565,18 @@ class ConvertWorker(QThread):
             last = [l for l in stderr_tail.strip().splitlines() if l.strip()]
             self.job_done.emit(job.row_id, False,
                                last[-1] if last else f"FFmpeg error (code {rc})")
+
+    def _run_svg(self, job: Job):
+        """SVG → PNG mit Alpha in 4K (bei Auflösung '1080p' in 1080p)."""
+        box = (1920, 1080) if job.res_key == "1080" else (3840, 2160)
+        self.job_started.emit(job.row_id, Path(job.src).stem + ".png")
+        try:
+            out = svg_to_png(job.src, *box)
+        except Exception as exc:
+            self.job_done.emit(job.row_id, False, f"SVG → PNG failed: {exc}")
+            return
+        self.progress.emit(job.row_id, 100)
+        self.job_done.emit(job.row_id, True, out.name)
 
     def _run_webp(self, job: Job):
         """WebP → PNG mit Alpha (kein FFmpeg)."""
@@ -1128,6 +1181,11 @@ class MainWindow(QWidget):
         hint.setStyleSheet("color:#9aa0a6; font-size:11px;")
         root.addWidget(hint)
 
+        hint2 = QLabel("SVG / WebP → PNG with alpha. SVG renders at 4K "
+                       "(choose 1080p to get 1920×1080).")
+        hint2.setStyleSheet("color:#9aa0a6; font-size:11px;")
+        root.addWidget(hint2)
+
     # ---------- Einstellungen ----------
     def _restore_settings(self):
         key = self.settings.value("preset", PRESETS[0].key)
@@ -1190,8 +1248,8 @@ class MainWindow(QWidget):
         # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
         prepared = []   # (path, start, end, out_path)
         for path in paths:
-            if Path(path).suffix.lower() == ".webp":
-                prepared.append((path, None, None, None))  # WebP → PNG, kein Trim
+            if Path(path).suffix.lower() in IMAGE_EXTS:
+                prepared.append((path, None, None, None))  # WebP/SVG → PNG, kein Trim
                 continue
             if not trim:
                 prepared.append((path, None, None, None))

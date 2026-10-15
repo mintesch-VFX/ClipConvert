@@ -31,6 +31,11 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 - **WebP → PNG**: Wird eine `.webp`-Datei reingezogen, wird sie zu **PNG mit
   Alpha** gewandelt (statisch → eine PNG, animiert → PNG-Sequenz). Presets/
   Auflösung/Trim gelten dafür nicht.
+- **SVG → PNG in 4K**: `.svg`/`.svgz` werden zu **PNG mit Alpha** gerendert,
+  standardmäßig eingepasst in **3840×2160** (Seitenverhältnis bleibt, es wird
+  auch hochskaliert – Vektor bleibt scharf). Bei Auflösung „1080p" wird in
+  1920×1080 gerendert. Ausgabe `name.png` neben der Quelle, Hintergrund
+  transparent. Presets/Trim gelten dafür nicht.
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -39,7 +44,7 @@ Adobe Media Encoder bei Standard-Konvertierungen.
 py clipconvert.py
 ```
 
-Benötigt Python 3.10+, PySide6, Pillow (für WebP→PNG) und
+Benötigt Python 3.10+, PySide6 (inkl. QtSvg für SVG→PNG), Pillow (für WebP→PNG) und
 `bin\ffmpeg.exe` / `bin\ffprobe.exe`
 (FFmpeg-Build von https://www.gyan.dev/ffmpeg/builds/).
 
@@ -67,7 +72,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.10.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.11.0.zip
 ```
 
 ## Technische Details
