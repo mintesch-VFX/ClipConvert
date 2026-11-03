@@ -36,6 +36,17 @@ Adobe Media Encoder bei Standard-Konvertierungen.
   auch hochskaliert – Vektor bleibt scharf). Bei Auflösung „1080p" wird in
   1920×1080 gerendert. Ausgabe `name.png` neben der Quelle, Hintergrund
   transparent. Presets/Trim gelten dafür nicht.
+- **EXR-Sequenz → Video (ACES → sRGB / Rec.709)**: EXR-Frames (ein Frame, mehrere
+  oder ein ganzer Ordner) werden zu einer Sequenz gebündelt und mit der
+  **ACES-1.0-SDR-Transformation (RRT + ODT)** in ein Video gewandelt.
+  - Quelle: **ACEScg (AP1)** oder **ACES2065-1 (AP0)**
+  - Display: **sRGB** oder **Rec.709 (BT.1886)** – das Video wird passend getaggt
+    (BT.709, tv-range, Transfer sRGB bzw. BT.709)
+  - Ausgabe über die normale Formatliste: **H.264 MP4** oder **ProRes
+    (QuickTime .mov)**; Bildrate frei wählbar (Default 24)
+  - Auflösung nativ / 1080p / 4K; Alpha wird nicht übernommen; Lücken in der
+    Sequenz werden als Fehler gemeldet. Trim und Audio gelten dafür nicht.
+  - Ausgabe `name_<suffix>.mp4` im Ordner der Frames (ohne Bildnummer)
 - Vorhandene Dateien werden nie überschrieben (`_1`, `_2`, … wird angehängt)
 
 ## Entwicklung
@@ -46,7 +57,27 @@ py clipconvert.py
 
 Benötigt Python 3.10+, PySide6 (inkl. QtSvg für SVG→PNG), Pillow (für WebP→PNG) und
 `bin\ffmpeg.exe` / `bin\ffprobe.exe`
-(FFmpeg-Build von https://www.gyan.dev/ffmpeg/builds/).
+(FFmpeg-Build von https://www.gyan.dev/ffmpeg/builds/) sowie den Ordner `luts\`
+(ACES-LUTs, siehe unten).
+
+### ACES-LUTs (`luts\`)
+
+FFmpeg hat keinen OCIO-Filter. Die ACES-Transformation wird deshalb einmalig mit
+OpenColorIO als 3D-LUT gebacken und zur Laufzeit per `lut1d` (ACEScct-Shaper) +
+`lut3d` angewendet; ACES2065-1 geht vorher exakt per Matrix nach ACEScg. Die
+fertigen Dateien liegen im Repo (`luts\*.cube`, ~17 MB) – OpenColorIO ist zur
+Laufzeit **nicht** nötig. Neu backen (nur bei Änderungen, braucht
+`pip install opencolorio numpy`):
+
+```
+py tools\bake_aces_luts.py --size 65
+```
+
+Basis ist die OCIO-Built-in-Config `cg-config-v2.2.0_aces-v1.3_ocio-v2.4`
+(View „ACES 1.0 – SDR Video“, gleiche RRT+ODT wie Nukes `aces_1.2`). Gemessen
+gegen die OCIO-Referenz (Ende-zu-Ende, 8-Bit-Codes): neutral max. ~1,3 Codes,
+farbige Testfelder max. ~2,7 Codes (H.264); sehr gesättigte Extremfarben
+außerhalb des Display-Gamuts weichen stärker ab (LUT-Näherung).
 
 ## Build & Weitergabe
 
@@ -54,8 +85,9 @@ Benötigt Python 3.10+, PySide6 (inkl. QtSvg für SVG→PNG), Pillow (für WebP�
 # 1. EXE bauen
 py -m PyInstaller --noconfirm --clean --windowed --name ClipConvert --icon clipconvert.ico clipconvert.py
 
-# 2. FFmpeg in den Build kopieren
+# 2. FFmpeg und ACES-LUTs in den Build kopieren
 Copy-Item bin -Destination dist\ClipConvert -Recurse
+Copy-Item luts -Destination dist\ClipConvert -Recurse
 
 # 3. Installer bauen (Inno Setup 6)
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
@@ -72,7 +104,7 @@ keine Registry-Einträge). Ist der Ordner schreibgeschützt, weicht die App
 auf das Benutzerprofil aus.
 
 ```powershell
-Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.11.0.zip
+Compress-Archive -Path dist\ClipConvert -DestinationPath installer_out\ClipConvert-Portable-1.12.0.zip
 ```
 
 ## Technische Details

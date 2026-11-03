@@ -31,12 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "ClipConvert"
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.12.0"
 
 VIDEO_EXTS = {
     ".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
     ".mts", ".m2ts", ".m2v", ".wmv", ".flv", ".vob", ".ts", ".mp4v", ".3gp",
-    ".dv", ".y4m", ".ogv", ".gif", ".webp", ".svg", ".svgz",
+    ".dv", ".y4m", ".ogv", ".gif", ".webp", ".svg", ".svgz", ".exr",
 }
 
 # Bilddateien, die direkt zu PNG gewandelt werden (kein Video-Preset, kein Trim)
@@ -306,6 +306,168 @@ def numbered_output(src_path: Path, suffix: str, container: str,
         n += 1
 
 
+# --------------------------------------------------------------------------
+# EXR-Sequenzen: ACES (ACEScg / ACES2065-1) → sRGB / Rec.709
+# --------------------------------------------------------------------------
+# Farbtransformation: ACES 1.0 SDR (RRT + ODT, wie Nukes aces_1.2). FFmpeg hat
+# keinen OCIO-Filter, daher wird die Transformation vorab (tools/bake_aces_luts.py,
+# OpenColorIO) als 3D-LUT gebacken und hier per lut1d (Log-Shaper) + lut3d
+# angewendet. ACES2065-1 (AP0) geht vorher exakt per Matrix nach ACEScg (AP1).
+
+ACES_SOURCES = [("acescg", "ACEScg (AP1)"), ("aces2065", "ACES2065-1 (AP0)")]
+ACES_DISPLAYS = [("srgb", "sRGB"), ("rec709", "Rec.709 (BT.1886)")]
+SEQ_FPS = [("24000/1001", "23.976"), ("24", "24"), ("25", "25"),
+           ("30000/1001", "29.97"), ("30", "30"), ("50", "50"),
+           ("60000/1001", "59.94"), ("60", "60")]
+ACES_SHAPER = "shaper_acescct.cube"
+# Transfer-Tag des Ausgabevideos je Display (Primaries/Matrix sind immer BT.709)
+DISPLAY_TRC = {"srgb": "iec61966-2-1", "rec709": "bt709"}
+# ACES2065-1 (AP0) → ACEScg (AP1), aus OpenColorIO
+AP0_TO_AP1 = (
+    (1.4514392614, -0.2365107536, -0.2149285674),
+    (-0.0765537769, 1.1762297153, -0.0996759236),
+    (0.0083161481, -0.0060324497, 0.9977163076),
+)
+_FRAME_RE = re.compile(r"^(?P<prefix>.*?)(?P<num>\d+)$")
+
+
+def luts_dir() -> Path:
+    return resource_dir() / "luts"
+
+
+def aces_lut_name(display: str) -> str:
+    return f"aces_acescg_to_{display}.cube"
+
+
+def fps_value(fps: str) -> float:
+    """'24000/1001' → 23.976…, '24' → 24.0."""
+    if "/" in fps:
+        a, b = fps.split("/", 1)
+        return float(a) / float(b)
+    return float(fps)
+
+
+def find_exr_sequences(paths: list) -> tuple:
+    """Trennt paths in (Nicht-EXR-Pfade, EXR-Sequenzen).
+
+    EXR-Dateien werden zu Sequenzen zusammengefasst. Wird nur ein einzelnes Bild
+    (oder ein Teil) gezogen, werden die übrigen Frames derselben Sequenz im Ordner
+    automatisch ergänzt. Jede Sequenz ist ein dict mit dir, prefix, pad, ext,
+    start, end, count, missing, pattern (FFmpeg-Muster), first, name, out_stem."""
+    others, exr = [], []
+    for p in paths:
+        (exr if Path(p).suffix.lower() == ".exr" else others).append(Path(p))
+    if not exr:
+        return [str(p) for p in others], []
+
+    # (Ordner, Prefix)-Schlüssel der gezogenen Dateien; unnummerierte → Einzelbild
+    wanted, singles = set(), []
+    for p in exr:
+        m = _FRAME_RE.match(p.stem)
+        if m:
+            wanted.add((p.parent, m.group("prefix")))
+        else:
+            singles.append(p)
+
+    groups = {}   # (dir, prefix) -> {num_str: Path}
+    for d in sorted({k[0] for k in wanted}, key=str):
+        try:
+            siblings = [f for f in d.iterdir() if f.suffix.lower() == ".exr"]
+        except OSError:
+            siblings = [p for p in exr if p.parent == d]
+        for f in siblings:
+            m = _FRAME_RE.match(f.stem)
+            if m and (d, m.group("prefix")) in wanted:
+                groups.setdefault((d, m.group("prefix")), {})[m.group("num")] = f
+
+    seqs = []
+    for (d, prefix), files in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+        # Mit führenden Nullen → je Stellenzahl eigene Sequenz; ohne → ungepolstert
+        padded = any(len(n) > 1 and n.startswith("0") for n in files)
+        buckets = {}
+        for num, f in files.items():
+            buckets.setdefault(len(num) if padded else 0, {})[int(num)] = f
+        for pad_key, frames in sorted(buckets.items()):
+            nums = sorted(frames)
+            first = frames[nums[0]]
+            ext = first.suffix
+            pad = pad_key if padded else 0      # ohne führende Nullen: "%d"
+            fmt = f"%0{pad}d" if pad else "%d"
+            present = set(nums)
+            missing = [n for n in range(nums[0], nums[-1] + 1) if n not in present]
+            count = len(nums)
+            pref_ff = prefix.replace("%", "%%")
+            if count > 1:
+                shown = (f"{nums[0]:0{pad}d}-{nums[-1]:0{pad}d}" if pad
+                         else f"{nums[0]}-{nums[-1]}")
+                name = f"{prefix}[{shown}]{ext}"
+                out_stem = prefix.rstrip("._- ") or d.name
+            else:
+                name = first.name
+                out_stem = first.stem
+            seqs.append({"dir": d, "prefix": prefix, "pad": pad, "ext": ext,
+                         "start": nums[0], "end": nums[-1], "count": count,
+                         "missing": missing, "first": first, "name": name,
+                         "pattern": f"{pref_ff}{fmt}{ext}", "out_stem": out_stem})
+    for p in singles:   # EXR ohne Bildnummer = Einzelbild
+        seqs.append({"dir": p.parent, "prefix": "", "pad": 0, "ext": p.suffix,
+                     "start": 0, "end": 0, "count": 1, "missing": [], "first": p,
+                     "name": p.name, "pattern": p.name.replace("%", "%%"),
+                     "out_stem": p.stem})
+    return [str(p) for p in others], seqs
+
+
+def _fit_even(iw: int, ih: int, box) -> tuple:
+    """Zielgröße: in die Box einpassen (Seitenverhältnis bleibt), gerade Maße."""
+    s = min(box[0] / iw, box[1] / ih) if box else 1.0
+    return max(2, int(iw * s) // 2 * 2), max(2, int(ih * s) // 2 * 2)
+
+
+def build_sequence_command(seq: dict, info: dict, preset: Preset, res_key: str,
+                           aces_src: str, aces_display: str, fps: str,
+                           out_path: Path) -> tuple:
+    """FFmpeg-Kommando für EXR-Sequenz → Video. Muss mit cwd=luts_dir() laufen
+    (relative LUT-Pfade, vermeidet Windows-Pfad-Escaping im Filtergraphen).
+
+    Reihenfolge ist wichtig: FFmpegs `scale`/`format` klemmen Float-Werte auf 1.0,
+    szenenlineare ACES-Werte gehen aber weit darüber. Bis einschließlich der LUT
+    wird deshalb nichts skaliert oder konvertiert; Alpha-Verwerfen, Skalieren und
+    die YUV-Wandlung (zscale, ohne Klemmung) passieren erst danach im 0..1-Bereich."""
+    pix_fmt = preset.pix_fmt or "yuv444p10le"   # ProRes 4444: Alpha wird nicht übernommen
+    trc = DISPLAY_TRC[aces_display]
+    filters = []
+    if info.get("pix_fmt") not in ("gbrpf32le", "gbrapf32le"):
+        filters.append("format=gbrpf32le")      # nur für Exoten (Gray/uint); EXR liefert Float
+
+    if aces_src == "aces2065":
+        m = AP0_TO_AP1
+        filters.append("colorchannelmixer=" + ":".join(
+            f"{a}{b}={m[i][j]:.10f}" for i, a in enumerate("rgb") for j, b in enumerate("rgb")))
+
+    iw, ih = info.get("width", 0) or 2, info.get("height", 0) or 2
+    target = next(r[2] for r in RESOLUTIONS if r[0] == res_key)
+    w, h = _fit_even(iw, ih, target)
+    filters += [f"lut1d=file={ACES_SHAPER}:interp=linear",
+                f"lut3d=file={aces_lut_name(aces_display)}:interp=tetrahedral",
+                # Display-Werte auf 0..1 begrenzen (Out-of-Gamut aus der ODT, wie beim
+                # Schreiben in Nuke) und Alpha verwerfen; 16 bit reichen völlig.
+                "format=gbrp16le",
+                f"setparams=color_primaries=bt709:color_trc={trc}",
+                f"zscale=w={w}:h={h}:filter=lanczos:matrix=709:range=limited:"
+                f"dither=error_diffusion",
+                f"format={pix_fmt}"]
+
+    cmd = [FFMPEG, "-hide_banner", "-y", "-f", "image2", "-framerate", fps,
+           "-start_number", str(seq["start"]),
+           "-i", str(Path(seq["dir"]) / seq["pattern"]),
+           "-vf", ",".join(filters), "-an",
+           *preset.video_args, "-pix_fmt", pix_fmt,
+           "-colorspace", "bt709", "-color_primaries", "bt709",
+           "-color_trc", DISPLAY_TRC[aces_display], "-color_range", "tv",
+           "-progress", "pipe:1", "-nostats", str(out_path)]
+    return cmd, out_path
+
+
 def webp_to_png(src: str) -> list:
     """WebP → PNG mit Alpha. Statisch → eine PNG, animiert → PNG-Sequenz
     (jedes Frame als _0001.png …). Gibt die geschriebenen Pfade zurück."""
@@ -462,6 +624,10 @@ class Job:
     end: float = field(default=None)     # Out-Punkt in Sekunden
     cfr: bool = field(default=True)      # 29,97/59,94 → 30/60 CFR konformieren
     audio: bool = field(default=True)    # Tonspur mit übernehmen
+    seq: dict = field(default=None)      # EXR-Sequenz (siehe find_exr_sequences)
+    aces_src: str = field(default="acescg")     # "acescg" | "aces2065"
+    aces_display: str = field(default="srgb")   # "srgb" | "rec709"
+    fps: str = field(default="24")              # Bildrate der EXR-Sequenz
 
 
 class ConvertWorker(QThread):
@@ -495,6 +661,9 @@ class ConvertWorker(QThread):
         self.all_done.emit()
 
     def _run_job(self, job: Job):
+        if job.seq is not None:
+            self._run_sequence(job)
+            return
         suffix = Path(job.src).suffix.lower()
         if suffix == ".webp":
             self._run_webp(job)
@@ -520,7 +689,43 @@ class ConvertWorker(QThread):
                                       audio=job.audio)
         job.out_path = out_path
         self.job_started.emit(job.row_id, out_path.name)
+        self._execute(job, cmd, out_path, duration)
 
+    def _run_sequence(self, job: Job):
+        """EXR-Sequenz (ACES) → Video in sRGB / Rec.709."""
+        seq = job.seq
+        if job.preset.audio_only:
+            self.job_done.emit(job.row_id, False,
+                               "Audio presets can't be used for image sequences")
+            return
+        if seq["missing"]:
+            miss = seq["missing"]
+            shown = ", ".join(str(n) for n in miss[:6]) + (" …" if len(miss) > 6 else "")
+            self.job_done.emit(job.row_id, False,
+                               f"Missing frames ({len(miss)}): {shown}")
+            return
+        needed = [ACES_SHAPER, aces_lut_name(job.aces_display)]
+        if any(not (luts_dir() / f).is_file() for f in needed):
+            self.job_done.emit(job.row_id, False,
+                               "ACES LUT files not found (luts folder missing)")
+            return
+        info = probe(str(seq["first"]))
+        if not info.get("has_video"):
+            self.job_done.emit(job.row_id, False, "Could not read EXR frames")
+            return
+        out_path = job.out_path or unique_output(
+            Path(seq["dir"]) / f"{seq['out_stem']}{job.suffix}{job.preset.container}")
+        cmd, out_path = build_sequence_command(
+            seq, info, job.preset, job.res_key, job.aces_src, job.aces_display,
+            job.fps, out_path)
+        job.out_path = out_path
+        self.job_started.emit(job.row_id, out_path.name)
+        duration = seq["count"] / max(0.001, fps_value(job.fps))
+        self._execute(job, cmd, out_path, duration, cwd=str(luts_dir()))
+
+    def _execute(self, job: Job, cmd: list, out_path: Path, duration: float,
+                 cwd: str = None):
+        """Startet FFmpeg, meldet den Fortschritt und das Ergebnis."""
         # stderr in eine Tempdatei statt in eine Pipe: sonst kann der 64-KB-
         # Pipe-Puffer bei vielen FFmpeg-Warnungen (v.a. VFR) volllaufen, FFmpeg
         # blockiert beim Schreiben und die Konvertierung hängt (z.B. bei 98%).
@@ -529,7 +734,7 @@ class ConvertWorker(QThread):
             self._proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=err_file,
                 text=True, encoding="utf-8", errors="replace",
-                creationflags=CREATE_NO_WINDOW,
+                creationflags=CREATE_NO_WINDOW, cwd=cwd,
             )
         except OSError as exc:
             err_file.close()
@@ -1156,6 +1361,34 @@ class MainWindow(QWidget):
         crow.addStretch(1)
         root.addLayout(crow)
 
+        erow = QHBoxLayout()
+        erow.addWidget(QLabel("EXR sequence:"))
+        self.aces_src_box = QComboBox()
+        for key, label in ACES_SOURCES:
+            self.aces_src_box.addItem(label, key)
+        erow.addWidget(self.aces_src_box, 2)
+        erow.addWidget(QLabel("→"))
+        self.aces_disp_box = QComboBox()
+        for key, label in ACES_DISPLAYS:
+            self.aces_disp_box.addItem(label, key)
+        erow.addWidget(self.aces_disp_box, 2)
+        erow.addWidget(QLabel("at"))
+        self.fps_box = QComboBox()
+        for key, label in SEQ_FPS:
+            self.fps_box.addItem(label, key)
+        self.fps_box.setCurrentIndex(self.fps_box.findData("24"))
+        erow.addWidget(self.fps_box, 1)
+        erow.addWidget(QLabel("fps"))
+        tip = ("Drop an EXR sequence (or any frame of it) to render a video with "
+               "the ACES 1.0 SDR view transform (RRT + ODT).\n"
+               "Source: colour space of the EXR frames. Display: output encoding "
+               "(sRGB or Rec.709 / BT.1886).\n"
+               "Use the Format list for H.264 MP4 or ProRes QuickTime. "
+               "Trim and audio don't apply to sequences.")
+        for w in (self.aces_src_box, self.aces_disp_box, self.fps_box):
+            w.setToolTip(tip)
+        root.addLayout(erow)
+
         self.drop_list = DropList()
         self.drop_list.files_dropped.connect(self.add_files)
         root.addWidget(self.drop_list, 1)
@@ -1181,8 +1414,8 @@ class MainWindow(QWidget):
         hint.setStyleSheet("color:#9aa0a6; font-size:11px;")
         root.addWidget(hint)
 
-        hint2 = QLabel("SVG / WebP → PNG with alpha. SVG renders at 4K "
-                       "(choose 1080p to get 1920×1080).")
+        hint2 = QLabel("SVG / WebP → PNG with alpha (SVG at 4K). EXR sequences → "
+                       "ACES to sRGB / Rec.709 video (no trim, no audio).")
         hint2.setStyleSheet("color:#9aa0a6; font-size:11px;")
         root.addWidget(hint2)
 
@@ -1203,6 +1436,12 @@ class MainWindow(QWidget):
             str(self.settings.value("cfr_snap", "true")).lower() == "true")
         self.audio_check.setChecked(
             str(self.settings.value("audio_on", "true")).lower() == "true")
+        for box, key, default in ((self.aces_src_box, "aces_src", "acescg"),
+                                  (self.aces_disp_box, "aces_display", "srgb"),
+                                  (self.fps_box, "seq_fps", "24")):
+            idx = box.findData(self.settings.value(key, default))
+            if idx >= 0:
+                box.setCurrentIndex(idx)
         self._update_controls_enabled()
 
     def closeEvent(self, e):
@@ -1211,6 +1450,9 @@ class MainWindow(QWidget):
         self.settings.setValue("trim_mode", self.trim_btn.isChecked())
         self.settings.setValue("cfr_snap", self.cfr_check.isChecked())
         self.settings.setValue("audio_on", self.audio_check.isChecked())
+        self.settings.setValue("aces_src", self.aces_src_box.currentData())
+        self.settings.setValue("aces_display", self.aces_disp_box.currentData())
+        self.settings.setValue("seq_fps", self.fps_box.currentData())
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
@@ -1245,6 +1487,9 @@ class MainWindow(QWidget):
         cfr = self.cfr_check.isChecked()
         audio = self.audio_check.isChecked()
 
+        # EXR-Frames zu Sequenzen bündeln (kein Trim); der Rest läuft wie bisher.
+        paths, sequences = find_exr_sequences(paths)
+
         # Bei aktivem Trim-Modus zuerst pro Datei den In/Out-Dialog abfragen.
         prepared = []   # (path, start, end, out_path)
         for path in paths:
@@ -1267,7 +1512,7 @@ class MainWindow(QWidget):
                                        self._reserved)
             prepared.append((path, start, end, out_path))
 
-        if not prepared:
+        if not prepared and not sequences:
             return
 
         if self.worker is None or not self.worker.isRunning():
@@ -1293,6 +1538,20 @@ class MainWindow(QWidget):
             self.worker.add(Job(src=path, preset=preset, res_key=res_key,
                                 suffix=suffix, row_id=rid, out_path=out_path,
                                 start=start, end=end, cfr=cfr, audio=audio))
+
+        for seq in sequences:
+            self._row_counter += 1
+            rid = self._row_counter
+            item = QTreeWidgetItem([seq["name"], "Waiting …"])
+            item.setToolTip(0, f"{seq['first']}\n{seq['count']} frame(s)")
+            self.drop_list.addTopLevelItem(item)
+            self._items[rid] = item
+            self.worker.add(Job(
+                src=str(seq["first"]), preset=preset, res_key=res_key,
+                suffix=suffix, row_id=rid, seq=seq,
+                aces_src=self.aces_src_box.currentData(),
+                aces_display=self.aces_disp_box.currentData(),
+                fps=self.fps_box.currentData()))
 
         self.stop_btn.setEnabled(True)
         self.total_bar.setFormat("Converting … %p%")
