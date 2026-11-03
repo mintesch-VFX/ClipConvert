@@ -438,7 +438,10 @@ def build_sequence_command(seq: dict, info: dict, preset: Preset, res_key: str,
     trc = DISPLAY_TRC[aces_display]
     filters = []
     if info.get("pix_fmt") not in ("gbrpf32le", "gbrapf32le"):
-        filters.append("format=gbrpf32le")      # nur für Exoten (Gray/uint); EXR liefert Float
+        # Half-Float-EXR (gbrpf16le, der Normalfall bei Renderings) und Exoten: nach Float32
+        # wandeln. NICHT per `format=` allein: swscale klemmt dabei auf 1.0 und kappt alle
+        # Highlights; zscale wandelt verlustfrei.
+        filters += ["zscale", "format=gbrpf32le"]
 
     if aces_src == "aces2065":
         m = AP0_TO_AP1
