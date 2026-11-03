@@ -309,7 +309,8 @@ def numbered_output(src_path: Path, suffix: str, container: str,
 # --------------------------------------------------------------------------
 # EXR-Sequenzen: ACES (ACEScg / ACES2065-1) → sRGB / Rec.709
 # --------------------------------------------------------------------------
-# Farbtransformation: ACES 1.0 SDR (RRT + ODT, wie Nukes aces_1.2). FFmpeg hat
+# Farbtransformation: ACES 2.0 Output Transform, "SDR 100 nits (Rec.709)" (wie in
+# Nuke 17 mit ACES-2.0-Config). FFmpeg hat
 # keinen OCIO-Filter, daher wird die Transformation vorab (tools/bake_aces_luts.py,
 # OpenColorIO) als 3D-LUT gebacken und hier per lut1d (Log-Shaper) + lut3d
 # angewendet. ACES2065-1 (AP0) geht vorher exakt per Matrix nach ACEScg (AP1).
@@ -1380,7 +1381,7 @@ class MainWindow(QWidget):
         erow.addWidget(self.fps_box, 1)
         erow.addWidget(QLabel("fps"))
         tip = ("Drop an EXR sequence (or any frame of it) to render a video with "
-               "the ACES 1.0 SDR view transform (RRT + ODT).\n"
+               "the ACES 2.0 SDR output transform (100 nits).\n"
                "Source: colour space of the EXR frames. Display: output encoding "
                "(sRGB or Rec.709 / BT.1886).\n"
                "Use the Format list for H.264 MP4 or ProRes QuickTime. "

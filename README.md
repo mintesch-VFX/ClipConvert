@@ -38,7 +38,8 @@ Adobe Media Encoder bei Standard-Konvertierungen.
   transparent. Presets/Trim gelten dafür nicht.
 - **EXR-Sequenz → Video (ACES → sRGB / Rec.709)**: EXR-Frames (ein Frame, mehrere
   oder ein ganzer Ordner) werden zu einer Sequenz gebündelt und mit der
-  **ACES-1.0-SDR-Transformation (RRT + ODT)** in ein Video gewandelt.
+  **ACES-2.0-SDR-Transformation (100 nits)** in ein Video gewandelt – derselbe
+  Output-Transform wie in Nuke 17 mit ACES-2.0-Config.
   - Quelle: **ACEScg (AP1)** oder **ACES2065-1 (AP0)**
   - Display: **sRGB** oder **Rec.709 (BT.1886)** – das Video wird passend getaggt
     (BT.709, tv-range, Transfer sRGB bzw. BT.709)
@@ -73,11 +74,22 @@ Laufzeit **nicht** nötig. Neu backen (nur bei Änderungen, braucht
 py tools\bake_aces_luts.py --size 65
 ```
 
-Basis ist die OCIO-Built-in-Config `cg-config-v2.2.0_aces-v1.3_ocio-v2.4`
-(View „ACES 1.0 – SDR Video“, gleiche RRT+ODT wie Nukes `aces_1.2`). Gemessen
-gegen die OCIO-Referenz (Ende-zu-Ende, 8-Bit-Codes): neutral max. ~1,3 Codes,
-farbige Testfelder max. ~2,7 Codes (H.264); sehr gesättigte Extremfarben
-außerhalb des Display-Gamuts weichen stärker ab (LUT-Näherung).
+Basis ist die OCIO-Built-in-Config `cg-config-v4.0.0_aces-v2.0_ocio-v2.5`
+(braucht `opencolorio` >= 2.5; View „ACES 2.0 – SDR 100 nits (Rec.709)“ auf den
+Displays „sRGB – Display“ bzw. „Rec.1886 Rec.709 – Display“). Es gibt bewusst nur
+ACES 2.0, keine ACES-1.x-Variante. Die ACES-2.0-Kurve rollt sehr weich in Weiß
+(Szenenwert 16 → Code 249, erst ab ~128 → 255), deshalb reicht der Shaper bis 128;
+höhere Werte werden auf Weiß geklemmt.
+
+Gemessen gegen die OCIO-Referenz (Ende-zu-Ende über FFmpeg, 8-Bit-Codes):
+- Testfelder (H.264 und ProRes): neutral max. ~1,2 Codes, farbig max. ~1,4 (sRGB)
+  bzw. ~3,7 (Rec.709, reines Blau 0/0/0,18)
+- 512×512 Zufallsfarben: natürliche Farben max. 1,2 (99,9 % unter 0,6),
+  gesättigte max. 3,6 (99,9 % unter 1,0). Stark übersättigte Extremfarben
+  außerhalb des Display-Gamuts weichen mehr ab (bis ~13 Codes sRGB, ~23 Rec.709;
+  LUT-Näherung des Gamut-Mappings). Größere LUTs (97³) halbieren den Fehler bei
+  gesättigten Farben (3,6 → 1,6), bei den Extremfarben bringen sie nur ~25 %, und
+  sie kosten 51 statt 15 MB – deshalb bleibt es bei 65³.
 
 ## Build & Weitergabe
 

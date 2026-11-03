@@ -12,8 +12,9 @@ FFmpeg wendet sie so an:   lut1d=shaper_acescct.cube,lut3d=aces_<...>.cube
 (Der Shaper ist nötig, weil szenenlineare ACES-Werte bis weit über 1.0 gehen;
 eine 3D-LUT direkt im linearen Raum hätte in den Tiefen viel zu wenig Auflösung.)
 
-Basis: OpenColorIO Built-in-Config  cg-config-v2.2.0_aces-v1.3_ocio-v2.4,
-View "ACES 1.0 - SDR Video" (RRT + ODT, wie Nukes aces_1.2).
+Basis: OpenColorIO Built-in-Config  cg-config-v4.0.0_aces-v2.0_ocio-v2.5 (ACES 2.0,
+braucht opencolorio >= 2.5), View "ACES 2.0 - SDR 100 nits (Rec.709)" - derselbe
+View wie in Nuke 17 mit ACES-2.0-Config.
 """
 import argparse
 from pathlib import Path
@@ -21,12 +22,13 @@ from pathlib import Path
 import numpy as np
 import PyOpenColorIO as ocio
 
-CONFIG = "cg-config-v2.2.0_aces-v1.3_ocio-v2.4"
-VIEW = "ACES 1.0 - SDR Video"
+CONFIG = "cg-config-v4.0.0_aces-v2.0_ocio-v2.5"
+VIEW = "ACES 2.0 - SDR 100 nits (Rec.709)"
 
-# Obergrenze des szenenlinearen Bereichs. Alles darüber wird auf Weiß geklemmt
-# (die SDR-ODT erreicht Display-Weiß bei ~16; 32 lässt Reserve).
-LIN_MAX = 32.0
+# Obergrenze des szenenlinearen Bereichs. Alles darüber wird auf Weiß geklemmt.
+# Die ACES-2.0-SDR-Kurve rollt sehr weich in Weiß (Szenenwert 32 -> erst Code 252,
+# 128 -> 1.0), daher 128 statt der 32 aus der ACES-1.x-Variante.
+LIN_MAX = 128.0
 SHAPER_SIZE = 65536
 
 # Nur ACEScg-Eingang: ACES2065-1 (AP0) wird in der FFmpeg-Kette zuerst exakt per
