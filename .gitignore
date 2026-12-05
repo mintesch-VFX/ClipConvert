@@ -11,3 +11,6 @@ bin/
 # Lokales
 settings.ini
 .claude/
+
+# Persoenliche Projektanweisungen (enthaelt lokale Pfade)
+CLAUDE.md

@@ -97,9 +97,10 @@ Gemessen gegen die OCIO-Referenz (Ende-zu-Ende über FFmpeg, 8-Bit-Codes):
 # 1. EXE bauen
 py -m PyInstaller --noconfirm --clean --windowed --name ClipConvert --icon clipconvert.ico clipconvert.py
 
-# 2. FFmpeg und ACES-LUTs in den Build kopieren
+# 2. FFmpeg, ACES-LUTs und Lizenzdateien in den Build kopieren
 Copy-Item bin -Destination dist\ClipConvert -Recurse
 Copy-Item luts -Destination dist\ClipConvert -Recurse
+Copy-Item LICENSE, THIRD_PARTY_NOTICES.md -Destination dist\ClipConvert
 
 # 3. Installer bauen (Inno Setup 6)
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
@@ -152,3 +153,12 @@ jedes Frame neu auf ein 30- bzw. 60-fps-Raster indiziert und mit `-r T
 FFmpeg-`stderr` läuft in eine temporäre Datei (nicht in eine Pipe), damit der
 Pipe-Puffer bei vielen Warnungen (v.a. VFR) nicht volllaufen und die
 Konvertierung blockieren kann.
+
+## Lizenz
+
+ClipConvert steht unter der [MIT-Lizenz](LICENSE).
+
+Die Release-Pakete (Installer und Portable-ZIP) enthalten außerdem **FFmpeg**
+(GPLv3-Build von gyan.dev) sowie Qt/PySide6 und weitere Bibliotheken unter deren
+eigenen Lizenzen. Details und Quellcode-Hinweise stehen in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
